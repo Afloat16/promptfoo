@@ -16,16 +16,16 @@ jobs:
     permissions:
       contents: read
     env:
-      SOURCE_SHA: 3962291171534f75fb9f613ef605f9e35b8543b5
-      SOURCE_TREE: 39a8f0d33f76499b54327c0e6bf5f03bbe8d337c
+      SOURCE_SHA: 28798fcfe111a3998987688011a7379d693e3165
+      SOURCE_TREE: 8e1f7788c32614716c71e5d053cd5e140e6284ee
       PYTHONDONTWRITEBYTECODE: '1'
       PROMPTFOO_ENABLE_OTEL: 'false'
     steps:
       - name: Checkout exact source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 3962291171534f75fb9f613ef605f9e35b8543b5
-          fetch-depth: 8
+          ref: 28798fcfe111a3998987688011a7379d693e3165
+          fetch-depth: 9
           persist-credentials: false
 
       - name: Verify source identity
@@ -325,6 +325,26 @@ jobs:
           }
           assert responses == [expected, expected], responses
           print("Confirmed two request responses retain an uncleared generator before shutdown.")
+          PY
+
+      - name: Verify queued request callbacks against prior production
+        run: |
+          git show 3962291171534f75fb9f613ef605f9e35b8543b5:src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
+          python - <<'PY'
+          import sys
+          import unittest
+          sys.path.insert(0, "src/python")
+          name = (
+              "worker_loop_test.TestPersistentWorkerLoop."
+              "test_cancels_request_timers_before_provider_exit_hooks"
+          )
+          result = unittest.TextTestRunner(verbosity=2).run(
+              unittest.defaultTestLoader.loadTestsFromName(name)
+          )
+          assert result.testsRun == 1 and len(result.failures) == 2
+          assert not result.errors and not result.skipped
+          assert all(test.id().startswith(name) for test, _ in result.failures)
+          print("Confirmed queued request timers and threadsafe callbacks survive until provider exit on prior production.")
           PY
 
       - name: Restore and verify exact source
