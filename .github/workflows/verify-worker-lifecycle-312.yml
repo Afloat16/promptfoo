@@ -16,16 +16,16 @@ jobs:
     permissions:
       contents: read
     env:
-      SOURCE_SHA: d98824e7d7f7433fc9c02c2f553af313bb8b9b99
-      SOURCE_TREE: e3d32c4689cac512c0609170c72597c3d2213f85
+      SOURCE_SHA: f588ab1adec7a1927f774508c0e89fbcb358bc93
+      SOURCE_TREE: 02a2450eba53f12739b528979568167fc7f5da1e
       PYTHONDONTWRITEBYTECODE: '1'
       PROMPTFOO_ENABLE_OTEL: 'false'
     steps:
       - name: Checkout exact source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: d98824e7d7f7433fc9c02c2f553af313bb8b9b99
-          fetch-depth: 10
+          ref: f588ab1adec7a1927f774508c0e89fbcb358bc93
+          fetch-depth: 11
           persist-credentials: false
 
       - name: Verify source identity
@@ -417,6 +417,7 @@ jobs:
               "                    return\n"
               "                # Cancelling a handle can release arguments whose finalizers create\n"
               "                # more request work. Drain that work before reaching the fixed point.\n"
+              "                await asyncio.sleep(0)\n"
               "                continue\n"
           )
           assert original.count(guarded) == 1
@@ -438,6 +439,61 @@ jobs:
           assert not result.errors and not result.skipped
           assert all(test.id().startswith(name) for test, _ in result.failures)
           print("Confirmed both callback-argument finalizer regressions without the final cleanup loop.")
+          PY
+
+      - name: Verify direct tasks executor work and cyclic generators against prior production
+        run: |
+          git show d98824e7d7f7433fc9c02c2f553af313bb8b9b99:src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
+          python - <<'PY'
+          import subprocess
+          import sys
+          import unittest
+          sys.path.insert(0, "src/python")
+
+          class CaptureTimeouts(unittest.TextTestResult):
+              def __init__(self, *args, **kwargs):
+                  super().__init__(*args, **kwargs)
+                  self.timeouts = []
+
+              def capture_timeout(self, test, err):
+                  if err is not None and isinstance(err[1], subprocess.TimeoutExpired):
+                      def decode(value):
+                          return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value or ""
+                      self.timeouts.append((test.id(), decode(err[1].stdout), decode(err[1].stderr)))
+
+              def addError(self, test, err):
+                  self.capture_timeout(test, err)
+                  super().addError(test, err)
+
+              def addSubTest(self, test, subtest, err):
+                  self.capture_timeout(subtest, err)
+                  super().addSubTest(test, subtest, err)
+
+          prefix = "worker_loop_test.TestPersistentWorkerLoop."
+          names = [
+              prefix + "test_drains_directly_constructed_request_tasks",
+              prefix + "test_drains_direct_tasks_created_when_discarding_callbacks",
+              prefix + "test_drains_unawaited_request_executor_futures",
+              prefix + "test_preserves_request_generator_ownership_through_later_gc",
+          ]
+          result = unittest.TextTestRunner(
+              verbosity=2, resultclass=CaptureTimeouts
+          ).run(unittest.defaultTestLoader.loadTestsFromNames(names))
+          assert result.testsRun == 4
+          assert len(result.failures) == 6 and len(result.errors) == 2
+          assert not result.skipped
+          assert {test.id() for test, _ in result.errors} == {names[0], names[2]}
+          assert sum(test.id().startswith(names[1]) for test, _ in result.failures) == 2
+          assert sum(test.id().startswith(names[3]) for test, _ in result.failures) == 4
+          assert all("subprocess.TimeoutExpired:" in detail for _, detail in result.errors)
+          assert len(result.timeouts) == 2
+          for test_id, output, stderr in result.timeouts:
+              lines = output.splitlines()
+              assert lines.count("READY") == 1, (test_id, lines)
+              assert sum(line.startswith("DONE|") for line in lines) == 2, (test_id, lines)
+              assert not stderr, (test_id, stderr)
+              print(test_id, "READY=1 DONE=2 before shutdown timeout; stderr empty")
+          print("Confirmed six assertions and two successful-response shutdown timeouts on prior production.")
           PY
 
       - name: Restore and verify exact source
