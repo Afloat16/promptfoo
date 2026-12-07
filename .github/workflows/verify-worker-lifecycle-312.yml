@@ -1,0 +1,96 @@
+name: Python 3.12 worker lifecycle verification
+
+on:
+  push:
+    branches:
+      - validation/20261207-worker-b99f277
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify exact worker source on Python 3.12
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    env:
+      SOURCE_SHA: b99f277a11b623476dbb2b6b2f3ae729ee6550a0
+      SOURCE_TREE: d4090892852e814dc6137efb0a50650ed05c41bb
+      PYTHONDONTWRITEBYTECODE: '1'
+      PROMPTFOO_ENABLE_OTEL: 'false'
+    steps:
+      - name: Checkout exact source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: b99f277a11b623476dbb2b6b2f3ae729ee6550a0
+          fetch-depth: 4
+          persist-credentials: false
+
+      - name: Verify source identity
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+
+      - name: Use Python 3.12
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        with:
+          version: '0.13.8'
+          python-version: '3.12'
+          activate-environment: true
+          venv-path: ${{ runner.temp }}/python-venv
+          enable-cache: false
+
+      - name: Run complete Python suite
+        run: |
+          python -c "import sys; assert sys.version_info[:2] == (3, 12); print(sys.version)"
+          python -m unittest discover -s src/python -p '*_test.py'
+
+      - name: Verify native warning regression against prior production
+        run: |
+          git show d36ea9f98507538ad1a424fc16143e5a7f8f576d:src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
+          python - <<'PY'
+          import sys
+          import unittest
+          sys.path.insert(0, "src/python")
+          name = (
+              "worker_loop_test.TestPersistentWorkerLoop."
+              "test_starts_with_warnings_as_errors_without_suppressing_provider_warnings"
+          )
+          result = unittest.TextTestRunner(verbosity=2).run(
+              unittest.defaultTestLoader.loadTestsFromName(name)
+          )
+          assert len(result.failures) == 1 and not result.errors, (
+              len(result.failures), len(result.errors)
+          )
+          print("Confirmed native Python 3.12 startup regression on prior production.")
+          PY
+
+      - name: Verify provider exit regression against prior production
+        run: |
+          git show 8e5b4ff9180db022275256eb83fa7d57effc14ee:src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
+          python - <<'PY'
+          import sys
+          import unittest
+          sys.path.insert(0, "src/python")
+          name = (
+              "worker_loop_test.TestPersistentWorkerLoop."
+              "test_preserves_provider_loop_and_generators_until_exit_hooks"
+          )
+          result = unittest.TextTestRunner(verbosity=2).run(
+              unittest.defaultTestLoader.loadTestsFromName(name)
+          )
+          assert len(result.failures) == 2 and not result.errors, (
+              len(result.failures), len(result.errors)
+          )
+          print("Confirmed both provider exit regressions on prior production.")
+          PY
+
+      - name: Restore and verify exact source
+        if: always()
+        run: |
+          git restore --source="$SOURCE_SHA" -- src/python/persistent_wrapper.py
+          git diff --exit-code
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
