@@ -16,16 +16,16 @@ jobs:
     permissions:
       contents: read
     env:
-      SOURCE_SHA: fd44644a1ff7d4d36e7651efa3314a5e6646c35d
-      SOURCE_TREE: 6aeb271475f640ce1305ca92bd2b262bfe88b83f
+      SOURCE_SHA: a1c9e57f4f598a75bf3993b9c3f5580cb8237633
+      SOURCE_TREE: 7b81a59fd9e197b42b24893a55a0062f1a256105
       PYTHONDONTWRITEBYTECODE: '1'
       PROMPTFOO_ENABLE_OTEL: 'false'
     steps:
       - name: Checkout exact source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: fd44644a1ff7d4d36e7651efa3314a5e6646c35d
-          fetch-depth: 6
+          ref: a1c9e57f4f598a75bf3993b9c3f5580cb8237633
+          fetch-depth: 7
           persist-credentials: false
 
       - name: Verify source identity
@@ -217,6 +217,64 @@ jobs:
           assert not result.errors and not result.skipped
           assert "TypeError: 'NoneType' object is not callable" in result.failures[0][1]
           print("Confirmed the legacy-loop regression exercises the optional executor guard.")
+          PY
+
+      - name: Verify request ownership regressions against prior production
+        run: |
+          git show fd44644a1ff7d4d36e7651efa3314a5e6646c35d:src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
+          python - <<'PY'
+          import subprocess
+          import sys
+          import unittest
+          sys.path.insert(0, "src/python")
+
+          class CaptureTimeouts(unittest.TextTestResult):
+              def __init__(self, *args, **kwargs):
+                  super().__init__(*args, **kwargs)
+                  self.timeout_outputs = []
+
+              def capture_timeout(self, test, err):
+                  if err is not None and isinstance(err[1], subprocess.TimeoutExpired):
+                      output = err[1].stdout or b""
+                      text = (
+                          output.decode("utf-8", errors="replace")
+                          if isinstance(output, bytes)
+                          else output
+                      )
+                      self.timeout_outputs.append((test.id(), text))
+
+              def addError(self, test, err):
+                  self.capture_timeout(test, err)
+                  super().addError(test, err)
+
+              def addSubTest(self, test, subtest, err):
+                  self.capture_timeout(subtest, err)
+                  super().addSubTest(test, subtest, err)
+
+          prefix = "worker_loop_test.TestPersistentWorkerLoop."
+          names = [
+              prefix + "test_closes_request_generators_without_closing_provider_generators",
+              prefix + "test_tracks_request_descendants_while_a_sync_handler_drives_the_loop",
+              prefix + "test_tracks_empty_context_callbacks_without_claiming_provider_work",
+              prefix + "test_closes_generators_started_in_request_callbacks",
+          ]
+          result = unittest.TextTestRunner(
+              verbosity=2, resultclass=CaptureTimeouts
+          ).run(unittest.defaultTestLoader.loadTestsFromNames(names))
+          assert result.testsRun == 4
+          assert len(result.failures) == 4
+          assert len(result.errors) == 3
+          assert not result.skipped
+          assert all("subprocess.TimeoutExpired:" in detail for _, detail in result.errors)
+          assert len(result.timeout_outputs) == 3
+          done_counts = []
+          for test_id, output in result.timeout_outputs:
+              lines = output.splitlines()
+              assert lines.count("READY") == 1, (test_id, lines)
+              done_counts.append(sum(line.startswith("DONE|") for line in lines))
+              print(test_id, "READY=1", "DONE=" + str(done_counts[-1]))
+          assert sorted(done_counts) == [1, 1, 2], done_counts
+          print("Confirmed request-owned generator and callback assertions plus shutdown timeouts on prior production.")
           PY
 
       - name: Restore and verify exact source
