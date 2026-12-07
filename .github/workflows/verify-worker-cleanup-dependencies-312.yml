@@ -1,4 +1,6 @@
-name: Python 3.12 cleanup dependency verification
+# Publish on validation/20261207-worker-cleanup-dependencies as a normal child of
+# 73497d5717c35c398d33ff795642ab8a7d07268b. Replace every remaining placeholder.
+name: Python 3.12 task creation and GC verification
 
 on:
   push:
@@ -10,23 +12,25 @@ permissions:
 
 jobs:
   verify:
-    name: Verify exact cleanup source on Python 3.12
+    name: Verify exact task creation and GC source on Python 3.12
     runs-on: ubuntu-latest
     timeout-minutes: 6
     permissions:
       contents: read
     env:
-      SOURCE_SHA: 0efb1b93dae5c52612014bb590ae57e6a9bae3bd
-      SOURCE_TREE: 1e7053e11018382c196436c61e8d7dc1d90d6a2b
-      BASE_SHA: 3eb50c17ec3a5c05edba2ea9ae04f18124257bd2
-      UPSTREAM_MAIN_SHA: cf955031a06c86b060dbd9b2dd90f1cf49797771
+      SOURCE_SHA: 45a669c6f60e597c8c111a2c786f5e84b99cda5a
+      SOURCE_TREE: 20ed21f4f5dbd6b1a564b12fe8d4f20e7046f0fa
+      SOURCE_PARENTS: '0efb1b93dae5c52612014bb590ae57e6a9bae3bd 7329df09858f033974ec1ee63fb51e5fcc19e90a'
+      PRODUCTION_SHA256: 343438e26475ce2ffea0d5f936e72751bfc0914a0e680048235f503ea043c251
+      TEST_SHA256: aaaed785746704068fb58c0c07483b4bc3b4116fb8188a80bc7ffd845f876d0d
+      BASE_SHA: 0efb1b93dae5c52612014bb590ae57e6a9bae3bd
       PYTHONDONTWRITEBYTECODE: '1'
       PROMPTFOO_ENABLE_OTEL: 'false'
     steps:
       - name: Checkout exact source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 0efb1b93dae5c52612014bb590ae57e6a9bae3bd
+          ref: 45a669c6f60e597c8c111a2c786f5e84b99cda5a
           fetch-depth: 3
           persist-credentials: false
 
@@ -34,7 +38,7 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
-          test "$(git show -s --format=%P HEAD)" = "$BASE_SHA $UPSTREAM_MAIN_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$SOURCE_PARENTS"
 
       - name: Use Python 3.12
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
@@ -50,10 +54,19 @@ jobs:
           git diff --exit-code "$BASE_SHA" "$SOURCE_SHA" -- src/python/persistent_wrapper_test.py src/python/wrapper.py src/python/wrapper_test.py
           python - <<'PY_CHECK'
           import ast
+          import hashlib
           import os
           from pathlib import Path
           import subprocess
 
+          for filename, key in (
+              ("persistent_wrapper.py", "PRODUCTION_SHA256"),
+              ("worker_loop_test.py", "TEST_SHA256"),
+          ):
+              expected = os.environ[key]
+              assert len(expected) == 64 and all(char in "0123456789abcdef" for char in expected)
+              actual = hashlib.sha256(Path("src/python", filename).read_bytes()).hexdigest()
+              assert actual == expected, (filename, actual, expected)
           base = os.environ["BASE_SHA"]
           previous = ast.parse(subprocess.check_output(
               ["git", "show", base + ":src/python/worker_loop_test.py"], text=True
@@ -69,30 +82,22 @@ jobs:
               }
 
           before, after = definitions(previous), definitions(current)
-          assert len(before) == 68, len(before)
-          assert sum(owner == "TestPersistentWorkerLoop" for owner, _ in before) == 67
-          assert sum(isinstance(node, kinds) for node in ast.walk(previous)) == 68
+          assert len(before) == 81, len(before)
+          assert sum(owner == "TestPersistentWorkerLoop" for owner, _ in before) == 80
+          assert sum(isinstance(node, kinds) for node in ast.walk(previous)) == 81
           assert set(before) <= set(after)
           assert all(after[name] == body for name, body in before.items())
           additions = {
               ("TestPersistentWorkerLoop", name) for name in (
-                  "test_closes_dependent_gc_and_retained_request_generators",
-                  "test_reports_errors_raised_while_cancelling_request_tasks",
-                  "test_reports_task_cancellation_errors_to_stderr",
-                  "assert_task_cancellation_errors",
-                  "test_removes_request_signal_handlers_before_provider_exit",
-                  "test_unregisters_cancelled_request_signal_handlers",
-                  "test_preserves_provider_signal_method_replacements",
-                  "test_discards_queued_request_signal_handles_after_provider_replacement",
-                  "assert_signal_handler_cleanup",
-                  "test_drains_signal_argument_cleanup_before_dependent_io_watchers",
-                  "test_drains_io_argument_cleanup_before_dependent_signal_handlers",
-                  "test_preserves_native_signal_registration_errors",
-                  "test_preserves_unsupported_signal_registration_errors",
+                  "test_avoids_loop_wide_scans_for_default_request_tasks",
+                  "test_rechecks_custom_factories_after_default_task_creation",
+                  "test_callback_registration_allows_cyclic_generator_gc_reentry",
+                  "test_callback_snapshots_allow_generator_finalizer_reentry",
+                  "test_retires_cancelled_generator_submission_handles",
               )
           }
-          assert len(additions) == 13
-          assert sum(name.startswith("test_") for _, name in additions) == 11
+          assert len(additions) == 5
+          assert all(name.startswith("test_") for _, name in additions)
           assert set(after) - set(before) == additions
           imports = lambda tree: [
               ast.dump(node, include_attributes=False)
@@ -106,180 +111,95 @@ jobs:
                       if not isinstance(node, kinds) or (owner.name, node.name) not in additions
                   ]
           assert ast.dump(previous, include_attributes=False) == ast.dump(current, include_attributes=False)
-          print("Verified all 68 existing test/helper definitions (67 worker methods plus EchoHandler.handle), imports and the complete original test AST are unchanged.")
-          print("Verified the three supporting Python files are unchanged from exact 3eb50c17 production.")
-          historical_hooks = "https://github.com/Afloat16/promptfoo/actions/runs/47862888090"
-          historical_lifecycle = "https://github.com/Afloat16/promptfoo/actions/runs/47855490019"
-          print("Completed d766 loop-hook evidence:", historical_hooks)
-          print("Completed eedb lifecycle evidence:", historical_lifecycle)
-          print("The I/O cleanup helper was renamed to _cancel_request_event_handles; old source-mutation anchors are not asserted unchanged or rerun here.")
+          print("Verified all 81 existing test/helper definitions and the complete original test AST are unchanged.")
+          print("Verified all three supporting Python files are unchanged from exact 0efb production.")
+          historical = "https://github.com/Afloat16/promptfoo/actions/runs/47871464957"
+          print("Completed 0efb cleanup and historical coverage verification:", historical)
           with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
               summary.write(
-                  "## Historical verification retained\n\n"
-                  "The original 68 test/helper definitions, imports, complete original test AST "
-                  "and three supporting Python files match "
-                  "`3eb50c17ec3a5c05edba2ea9ae04f18124257bd2`.\n\n"
-                  "[Completed d766 Python 3.12 loop-hook verification](" + historical_hooks + ") "
-                  "and [completed eedb lifecycle negative controls](" + historical_lifecycle + ") "
-                  "remain evidence for their respective pinned sources.\n\n"
-                  "This run executes all 106 final tests and the new generator-dependency, "
-                  "task-error and signal-handler controls against exact 3eb production, "
-                  "using the same final test file bytes.\n\n"
-                  "The I/O cleanup helper is now `_cancel_request_event_handles`. "
-                  "The historical source-mutation anchors are not claimed unchanged.\n"
+                  "## Preserved coverage and current verification\n\n"
+                  "All 81 existing test/helper definitions, the complete original test AST, "
+                  "and three supporting Python files match exact "
+                  "`0efb1b93dae5c52612014bb590ae57e6a9bae3bd`.\n\n"
+                  "[Completed 0efb Python 3.12 verification](" + historical + ") "
+                  "records the earlier cleanup dependency, task-error and signal controls, "
+                  "plus the provenance of earlier lifecycle verification.\n\n"
+                  "This run executes all 111 current tests and the new task-creation/GC "
+                  "regressions against exact 0efb production with the same final test bytes. "
+                  "Task-creation assertions count loop scans and verify ownership; elapsed time "
+                  "is not a test threshold.\n"
               )
           PY_CHECK
 
-      - name: Run complete 106-test Python suite
+      - name: Run complete 111-test Python suite
         run: |
           python - <<'PY_CHECK'
+          import hashlib
+          import os
+          from pathlib import Path
           import sys
           import unittest
           assert sys.version_info[:2] == (3, 12), sys.version
           print(sys.version)
+          expected_hashes = {
+              "persistent_wrapper.py": os.environ["PRODUCTION_SHA256"],
+              "worker_loop_test.py": os.environ["TEST_SHA256"],
+          }
+          def verify_hashes():
+              actual = {
+                  name: hashlib.sha256(Path("src/python", name).read_bytes()).hexdigest()
+                  for name in expected_hashes
+              }
+              assert actual == expected_hashes, actual
+          verify_hashes()
           result = unittest.TextTestRunner(verbosity=2).run(
               unittest.defaultTestLoader.discover("src/python", pattern="*_test.py")
           )
-          assert result.testsRun == 106, result.testsRun
+          assert result.testsRun == 111, result.testsRun
           assert result.wasSuccessful() and not result.skipped
-          print("Confirmed all 106 Python tests pass on the exact final source.")
+          verify_hashes()
+          print("Confirmed all 111 Python tests pass on the exact final source with unchanged source/test hashes.")
           PY_CHECK
 
-      - name: Verify dependent-generator shutdown regressions and reverse controls
+      - name: Verify ordinary task creation regressions and factory controls
         run: |
           git show "$BASE_SHA":src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
           test "$(git hash-object src/python/persistent_wrapper.py)" = "$(git rev-parse "$BASE_SHA":src/python/persistent_wrapper.py)"
           python - <<'PY_CHECK'
+          import hashlib
+          import os
+          from pathlib import Path
           import subprocess
           import sys
           import unittest
           sys.path.insert(0, "src/python")
+          assert sys.version_info[:2] == (3, 12), sys.version
+          assert hashlib.sha256(Path("src/python/worker_loop_test.py").read_bytes()).hexdigest() == os.environ["TEST_SHA256"]
+          assert hashlib.sha256(Path("src/python/persistent_wrapper.py").read_bytes()).hexdigest() == "9ec02a49c91201e8c67e9059d83ae23e1e1aa88942ee0323e10b752c44c3278f"
 
           class CaptureCases(unittest.TextTestResult):
               def __init__(self, *args, **kwargs):
                   super().__init__(*args, **kwargs)
                   self.cases = []
                   self.timeouts = []
+                  self.methods_with_subtests = set()
 
-              def addSubTest(self, test, subtest, err):
-                  status = "pass" if err is None else (
-                      "fail" if issubclass(err[0], test.failureException) else "error"
-                  )
-                  params = subtest.params
-                  mode = (params["dependency"], params["eager"])
+              def record(self, test, params, status, err=None):
+                  mode = (test._testMethodName, tuple(sorted(params.items())))
                   self.cases.append((mode, status))
                   if err is not None and isinstance(err[1], subprocess.TimeoutExpired):
                       def decode(value):
                           return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value or ""
                       self.timeouts.append((
-                          subtest.id(), mode, err[1].timeout,
-                          decode(err[1].stdout), decode(err[1].stderr),
+                          mode, err[1].timeout, decode(err[1].stdout), decode(err[1].stderr),
                       ))
-                  super().addSubTest(test, subtest, err)
-
-          name = (
-              "worker_loop_test.TestPersistentWorkerLoop."
-              "test_closes_dependent_gc_and_retained_request_generators"
-          )
-          result = unittest.TextTestRunner(
-              verbosity=2, resultclass=CaptureCases
-          ).run(unittest.defaultTestLoader.loadTestsFromName(name))
-          assert result.testsRun == 1 and not result.failures
-          assert len(result.errors) == 2 and not result.skipped
-          assert len(result.cases) == 4
-          expected = {
-              (dependency, eager): "error" if dependency == "gc_waits_retained" else "pass"
-              for dependency in ("gc_waits_retained", "retained_waits_gc")
-              for eager in (False, True)
-          }
-          assert dict(result.cases) == expected, result.cases
-          assert all(
-              test.id().startswith(name) and "subprocess.TimeoutExpired:" in detail
-              for test, detail in result.errors
-          )
-          assert len(result.timeouts) == 2
-          assert {mode for _, mode, _, _, _ in result.timeouts} == {
-              ("gc_waits_retained", False), ("gc_waits_retained", True),
-          }
-          for test_id, mode, timeout, output, stderr in result.timeouts:
-              assert timeout == 20, (test_id, timeout)
-              lines = output.splitlines()
-              assert lines.count("READY") == 1, (test_id, lines)
-              assert sum(line.startswith("DONE|") for line in lines) == 1, (test_id, lines)
-              assert not stderr, (test_id, stderr)
-              print(test_id, "READY=1 DONE=1 before a 20-second shutdown timeout; stderr empty")
-          print("Confirmed two dependent-generator shutdown timeouts and two passing reverse-dependency controls on exact 3eb production.")
-          PY_CHECK
-
-      - name: Verify task-error reporting regressions and ordinary-cancellation controls
-        run: |
-          git show "$BASE_SHA":src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
-          test "$(git hash-object src/python/persistent_wrapper.py)" = "$(git rev-parse "$BASE_SHA":src/python/persistent_wrapper.py)"
-          python - <<'PY_CHECK'
-          import sys
-          import unittest
-          sys.path.insert(0, "src/python")
-
-          class CaptureCases(unittest.TextTestResult):
-              def __init__(self, *args, **kwargs):
-                  super().__init__(*args, **kwargs)
-                  self.cases = []
-
-              def addSubTest(self, test, subtest, err):
-                  status = "pass" if err is None else (
-                      "fail" if issubclass(err[0], test.failureException) else "error"
-                  )
-                  params = subtest.params
-                  mode = (test._testMethodName, params["borrowed_loop"], params.get("raise_error"))
-                  self.cases.append((mode, status))
-                  super().addSubTest(test, subtest, err)
-
-          prefix = "worker_loop_test.TestPersistentWorkerLoop."
-          names = [
-              "test_reports_errors_raised_while_cancelling_request_tasks",
-              "test_reports_task_cancellation_errors_to_stderr",
-          ]
-          result = unittest.TextTestRunner(
-              verbosity=2, resultclass=CaptureCases
-          ).run(unittest.defaultTestLoader.loadTestsFromNames([prefix + name for name in names]))
-          assert result.testsRun == 2 and len(result.failures) == 4
-          assert not result.errors and not result.skipped
-          assert len(result.cases) == 6
-          expected = {
-              (names[0], borrowed, None): "fail" for borrowed in (False, True)
-          } | {
-              (names[1], borrowed, raises): "fail" if raises else "pass"
-              for borrowed in (False, True) for raises in (False, True)
-          }
-          assert dict(result.cases) == expected, result.cases
-          print("Confirmed four task-error reporting assertion failures and two passing ordinary-cancellation controls on exact 3eb production.")
-          PY_CHECK
-
-      - name: Verify signal regressions and provider compatibility controls
-        run: |
-          git show "$BASE_SHA":src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
-          test "$(git hash-object src/python/persistent_wrapper.py)" = "$(git rev-parse "$BASE_SHA":src/python/persistent_wrapper.py)"
-          python - <<'PY_CHECK'
-          import sys
-          import unittest
-          sys.path.insert(0, "src/python")
-
-          class CaptureCases(unittest.TextTestResult):
-              def __init__(self, *args, **kwargs):
-                  super().__init__(*args, **kwargs)
-                  self.cases = []
-                  self.methods_with_subtests = set()
-
-              def record(self, test, params, status):
-                  mode = (test._testMethodName, tuple(sorted(params.items())))
-                  self.cases.append((mode, status))
 
               def addSubTest(self, test, subtest, err):
                   self.methods_with_subtests.add(test.id())
                   status = "pass" if err is None else (
                       "fail" if issubclass(err[0], test.failureException) else "error"
                   )
-                  self.record(test, subtest.params, status)
+                  self.record(test, subtest.params, status, err)
                   super().addSubTest(test, subtest, err)
 
               def addSuccess(self, test):
@@ -288,49 +208,129 @@ jobs:
                   super().addSuccess(test)
 
               def addFailure(self, test, err):
-                  self.record(test, {}, "fail")
+                  self.record(test, {}, "fail", err)
                   super().addFailure(test, err)
 
               def addError(self, test, err):
-                  self.record(test, {}, "error")
+                  self.record(test, {}, "error", err)
                   super().addError(test, err)
 
-          prefix = "worker_loop_test.TestPersistentWorkerLoop."
           names = [
-              "test_removes_request_signal_handlers_before_provider_exit",
-              "test_unregisters_cancelled_request_signal_handlers",
-              "test_preserves_provider_signal_method_replacements",
-              "test_discards_queued_request_signal_handles_after_provider_replacement",
-              "test_drains_signal_argument_cleanup_before_dependent_io_watchers",
-              "test_drains_io_argument_cleanup_before_dependent_signal_handlers",
-              "test_preserves_native_signal_registration_errors",
-              "test_preserves_unsupported_signal_registration_errors",
+              "test_avoids_loop_wide_scans_for_default_request_tasks",
+              "test_rechecks_custom_factories_after_default_task_creation",
           ]
-          result = unittest.TextTestRunner(
-              verbosity=2, resultclass=CaptureCases
-          ).run(unittest.defaultTestLoader.loadTestsFromNames([prefix + name for name in names]))
-          assert result.testsRun == 8 and len(result.failures) == 9
+          prefix = "worker_loop_test.TestPersistentWorkerLoop."
+          result = unittest.TextTestRunner(verbosity=2, resultclass=CaptureCases).run(
+              unittest.defaultTestLoader.loadTestsFromNames([prefix + name for name in names])
+          )
+          assert result.testsRun == 2 and len(result.failures) == 3
           assert not result.errors and not result.skipped
-          assert len(result.cases) == 14, result.cases
           expected = {
-              (names[0], (("mode", mode),)): status for mode, status in (
-                  ("request", "fail"), ("cached_request", "fail"),
-                  ("provider_replace", "pass"), ("provider_readd", "pass"),
-                  ("request_readd", "fail"),
-              )
-          } | {
-              (names[1], (("mode", mode),)): "fail"
-              for mode in ("cancel_before", "cancel_after")
-          } | {
-              (names[3], (("mode", mode),)): "fail"
-              for mode in ("queued_request", "queued_cached")
-          } | {
-              (names[index], ()): "fail" if index in (2, 4) else "pass"
-              for index in (2, 4, 5, 6, 7)
+              (names[0], ()): "fail",
+              (names[1], (("shadow_getter", False),)): "fail",
+              (names[1], (("shadow_getter", True),)): "fail",
           }
-          assert dict(result.cases) == expected, result.cases
-          assert sum(status == "pass" for _, status in result.cases) == 5
-          print("Confirmed nine signal assertion failures and five passing provider, native-error and dependency-order controls on exact 3eb production.")
+          assert len(result.cases) == 3 and dict(result.cases) == expected, result.cases
+          assert all(test.id().startswith(prefix) for test, _ in result.failures)
+          print("Confirmed three loop-scan assertion failures on exact 0efb production; custom factory and provider ownership assertions are retained in the same fixtures.")
+          assert hashlib.sha256(Path("src/python/worker_loop_test.py").read_bytes()).hexdigest() == os.environ["TEST_SHA256"]
+          PY_CHECK
+
+      - name: Verify cyclic GC and registry snapshot regressions
+        run: |
+          git show "$BASE_SHA":src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
+          test "$(git hash-object src/python/persistent_wrapper.py)" = "$(git rev-parse "$BASE_SHA":src/python/persistent_wrapper.py)"
+          python - <<'PY_CHECK'
+          import hashlib
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import unittest
+          sys.path.insert(0, "src/python")
+          assert sys.version_info[:2] == (3, 12), sys.version
+          assert hashlib.sha256(Path("src/python/worker_loop_test.py").read_bytes()).hexdigest() == os.environ["TEST_SHA256"]
+          assert hashlib.sha256(Path("src/python/persistent_wrapper.py").read_bytes()).hexdigest() == "9ec02a49c91201e8c67e9059d83ae23e1e1aa88942ee0323e10b752c44c3278f"
+
+          class CaptureCases(unittest.TextTestResult):
+              def __init__(self, *args, **kwargs):
+                  super().__init__(*args, **kwargs)
+                  self.cases = []
+                  self.timeouts = []
+                  self.methods_with_subtests = set()
+
+              def record(self, test, params, status, err=None):
+                  mode = (test._testMethodName, tuple(sorted(params.items())))
+                  self.cases.append((mode, status))
+                  if err is not None and isinstance(err[1], subprocess.TimeoutExpired):
+                      def decode(value):
+                          return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value or ""
+                      self.timeouts.append((
+                          mode, err[1].timeout, decode(err[1].stdout), decode(err[1].stderr),
+                      ))
+
+              def addSubTest(self, test, subtest, err):
+                  self.methods_with_subtests.add(test.id())
+                  status = "pass" if err is None else (
+                      "fail" if issubclass(err[0], test.failureException) else "error"
+                  )
+                  self.record(test, subtest.params, status, err)
+                  super().addSubTest(test, subtest, err)
+
+              def addSuccess(self, test):
+                  if test.id() not in self.methods_with_subtests:
+                      self.record(test, {}, "pass")
+                  super().addSuccess(test)
+
+              def addFailure(self, test, err):
+                  self.record(test, {}, "fail", err)
+                  super().addFailure(test, err)
+
+              def addError(self, test, err):
+                  self.record(test, {}, "error", err)
+                  super().addError(test, err)
+
+          names = [
+              "test_callback_registration_allows_cyclic_generator_gc_reentry",
+              "test_callback_snapshots_allow_generator_finalizer_reentry",
+              "test_retires_cancelled_generator_submission_handles",
+          ]
+          prefix = "worker_loop_test.TestPersistentWorkerLoop."
+          result = unittest.TextTestRunner(verbosity=2, resultclass=CaptureCases).run(
+              unittest.defaultTestLoader.loadTestsFromNames([prefix + name for name in names])
+          )
+          assert result.testsRun == 3 and not result.failures and not result.skipped
+          assert len(result.errors) == 3, result.errors
+          expected = {
+              (names[0], (("cyclic", False),)): "pass",
+              (names[0], (("cyclic", True),)): "error",
+              (names[1], (("iteration", "items"),)): "error",
+              (names[1], (("iteration", "keys"),)): "error",
+              (names[2], ()): "pass",
+          }
+          assert len(result.cases) == 5 and dict(result.cases) == expected, result.cases
+          assert sum(status == "pass" for _, status in result.cases) == 2
+          assert all(
+              test.id().startswith(prefix) and "subprocess.TimeoutExpired:" in detail
+              for test, detail in result.errors
+          )
+          expected_done = {
+              (names[0], (("cyclic", True),)): 0,
+              (names[1], (("iteration", "items"),)): 1,
+              (names[1], (("iteration", "keys"),)): 0,
+          }
+          assert len(result.timeouts) == 3
+          assert {mode for mode, _, _, _ in result.timeouts} == set(expected_done)
+          for mode, timeout, output, stderr in result.timeouts:
+              assert timeout == 20, (mode, timeout)
+              lines = output.splitlines()
+              assert lines.count("READY") == 1, (mode, lines)
+              done = sum(line.startswith("DONE|") for line in lines)
+              assert done == expected_done[mode], (mode, lines)
+              assert not stderr, (mode, stderr)
+              print(mode, "READY=1", "DONE=" + str(done), "before a real 20-second timeout; stderr empty")
+          print("Confirmed three real cyclic-GC/registry-snapshot timeouts and two passing compatibility controls on exact 0efb production.")
+          assert hashlib.sha256(Path("src/python/worker_loop_test.py").read_bytes()).hexdigest() == os.environ["TEST_SHA256"]
           PY_CHECK
 
       - name: Restore and verify exact source
@@ -341,4 +341,4 @@ jobs:
           git diff --cached --exit-code
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
-          test "$(git show -s --format=%P HEAD)" = "$BASE_SHA $UPSTREAM_MAIN_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$SOURCE_PARENTS"
