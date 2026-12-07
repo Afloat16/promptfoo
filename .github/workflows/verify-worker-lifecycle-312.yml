@@ -16,16 +16,16 @@ jobs:
     permissions:
       contents: read
     env:
-      SOURCE_SHA: 0e0d1f93aaaff03325beb5ed2b37f371b3979133
-      SOURCE_TREE: f4abf1e53282aea01891e40c67d950dc9f2f4558
+      SOURCE_SHA: 6a45d818c538c78eaeb3494c5eb4d496aa66c069
+      SOURCE_TREE: 2e846c8e89c1267b87a168b5261a68360d5c7fdb
       PYTHONDONTWRITEBYTECODE: '1'
       PROMPTFOO_ENABLE_OTEL: 'false'
     steps:
       - name: Checkout exact source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 0e0d1f93aaaff03325beb5ed2b37f371b3979133
-          fetch-depth: 4
+          ref: 6a45d818c538c78eaeb3494c5eb4d496aa66c069
+          fetch-depth: 5
           persist-credentials: false
 
       - name: Verify source identity
@@ -87,7 +87,7 @@ jobs:
           print("Confirmed both provider exit regressions on prior production.")
           PY
 
-      - name: Verify request ownership and dynamic registration against prior production
+      - name: Verify borrowed-loop task cleanup against prior production
         run: |
           git show b99f277a11b623476dbb2b6b2f3ae729ee6550a0:src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
           python - <<'PY'
@@ -97,28 +97,39 @@ jobs:
           prefix = "worker_loop_test.TestPersistentWorkerLoop."
           names = [
               prefix + "test_borrowed_loop_drains_request_tasks_and_preserves_provider_work",
-              prefix + "test_preserves_loop_registered_during_a_sync_handler",
               prefix + "test_keeps_a_task_factory_replaced_by_the_provider",
           ]
           result = unittest.TextTestRunner(verbosity=2).run(
               unittest.defaultTestLoader.loadTestsFromNames(names)
           )
-          errors = result.errors
-          assert result.testsRun == 3 and len(errors) == 3, (
-              result.testsRun, len(errors)
-          )
+          assert result.testsRun == 2 and len(result.errors) == 1
           assert not result.failures and not result.skipped
-          borrowed = [
-              detail for test, detail in errors
-              if "test_borrowed_loop_drains_request_tasks" in str(test)
+          test, detail = result.errors[0]
+          assert test.id() == names[0] and "subprocess.TimeoutExpired:" in detail
+          print("Confirmed prior borrowed-loop shutdown timeout; factory replacement control passed.")
+          PY
+
+      - name: Verify synchronous provider regressions against prior production
+        run: |
+          git show 0e0d1f93aaaff03325beb5ed2b37f371b3979133:src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
+          python - <<'PY'
+          import sys
+          import unittest
+          sys.path.insert(0, "src/python")
+          prefix = "worker_loop_test.TestPersistentWorkerLoop."
+          names = [
+              prefix + "test_sync_dispatch_keeps_the_providers_running_loop_registered",
+              prefix + "test_sync_provider_tasks_remain_available_to_its_exit_hook",
+              prefix + "test_sync_provider_creates_its_own_loop_after_an_async_request",
+              prefix + "test_sync_lazy_loop_keeps_native_lookup_and_exit_hook_behavior",
           ]
-          dynamic = [
-              detail for test, detail in errors
-              if "test_preserves_loop_registered_during_a_sync_handler" in str(test)
-          ]
-          assert len(borrowed) == 1 and "subprocess.TimeoutExpired:" in borrowed[0]
-          assert len(dynamic) == 2 and all("FileNotFoundError:" in item for item in dynamic)
-          print("Confirmed prior shutdown timeout and both missing provider exit flushes; factory control passed.")
+          result = unittest.TextTestRunner(verbosity=2).run(
+              unittest.defaultTestLoader.loadTestsFromNames(names)
+          )
+          assert result.testsRun == 4 and len(result.failures) == 4
+          assert not result.errors and not result.skipped
+          assert {test.id() for test, _ in result.failures} == set(names)
+          print("Confirmed all four synchronous-provider regressions as assertion failures on prior production.")
           PY
 
       - name: Restore and verify exact source
