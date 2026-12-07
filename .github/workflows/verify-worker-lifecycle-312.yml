@@ -281,21 +281,50 @@ jobs:
         run: |
           git show a1c9e57f4f598a75bf3993b9c3f5580cb8237633:src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
           python - <<'PY'
+          import json
+          from pathlib import Path
+          import subprocess
           import sys
           import unittest
           sys.path.insert(0, "src/python")
+          responses = []
+          original_run = subprocess.run
+
+          def capture_worker(*args, **kwargs):
+              completed = original_run(*args, **kwargs)
+              output = completed.stdout or ""
+              if isinstance(output, bytes):
+                  output = output.decode("utf-8", errors="replace")
+              for line in output.splitlines():
+                  if line.startswith("DONE|"):
+                      path = Path(line.split("|", 1)[1])
+                      responses.append(json.loads(path.read_text(encoding="utf-8")))
+              return completed
+
           name = (
               "worker_loop_test.TestPersistentWorkerLoop."
               "test_dropped_request_generators_finalize_during_the_request"
           )
-          result = unittest.TextTestRunner(verbosity=2).run(
-              unittest.defaultTestLoader.loadTestsFromName(name)
-          )
+          subprocess.run = capture_worker
+          try:
+              result = unittest.TextTestRunner(verbosity=2).run(
+                  unittest.defaultTestLoader.loadTestsFromName(name)
+              )
+          finally:
+              subprocess.run = original_run
           assert result.testsRun == 1 and len(result.failures) == 1
           assert not result.errors and not result.skipped
           assert result.failures[0][0].id() == name
-          assert "release timed out" in result.failures[0][1]
-          print("Confirmed the strong registry delays generator finalization until shutdown.")
+          expected = {
+              "type": "result",
+              "data": {
+                  "output": "release timed out",
+                  "reference_cleared": False,
+                  "finalized": [],
+              },
+          }
+          assert responses == [expected, expected], responses
+          print("Confirmed two request responses retain an uncleared generator before shutdown.")
           PY
 
       - name: Restore and verify exact source
