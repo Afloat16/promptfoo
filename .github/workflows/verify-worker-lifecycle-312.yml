@@ -16,16 +16,16 @@ jobs:
     permissions:
       contents: read
     env:
-      SOURCE_SHA: f588ab1adec7a1927f774508c0e89fbcb358bc93
-      SOURCE_TREE: 02a2450eba53f12739b528979568167fc7f5da1e
+      SOURCE_SHA: 45f4f8bd8fbb7a3d59725dc488c2864e8263e78b
+      SOURCE_TREE: a7289ff92a975165fb8185c04491b04ef69ad06e
       PYTHONDONTWRITEBYTECODE: '1'
       PROMPTFOO_ENABLE_OTEL: 'false'
     steps:
       - name: Checkout exact source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: f588ab1adec7a1927f774508c0e89fbcb358bc93
-          fetch-depth: 11
+          ref: 45f4f8bd8fbb7a3d59725dc488c2864e8263e78b
+          fetch-depth: 13
           persist-credentials: false
 
       - name: Verify source identity
@@ -496,6 +496,99 @@ jobs:
           print("Confirmed six assertions and two successful-response shutdown timeouts on prior production.")
           PY
 
+      - name: Verify dependent finalizers and shared task contexts against prior production
+        run: |
+          git show f588ab1adec7a1927f774508c0e89fbcb358bc93:src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
+          python - <<'PY_CHECK'
+          import subprocess
+          import sys
+          import unittest
+          sys.path.insert(0, "src/python")
+
+          class CaptureTimeouts(unittest.TextTestResult):
+              def __init__(self, *args, **kwargs):
+                  super().__init__(*args, **kwargs)
+                  self.timeouts = []
+
+              def addSubTest(self, test, subtest, err):
+                  if err is not None and isinstance(err[1], subprocess.TimeoutExpired):
+                      def decode(value):
+                          return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value or ""
+                      self.timeouts.append((subtest.id(), decode(err[1].stdout), decode(err[1].stderr)))
+                  super().addSubTest(test, subtest, err)
+
+          prefix = "worker_loop_test.TestPersistentWorkerLoop."
+          names = [
+              prefix + "test_cancels_request_tasks_before_awaiting_dropped_generator_cleanup",
+              prefix + "test_preserves_provider_tasks_sharing_an_explicit_request_context",
+          ]
+          result = unittest.TextTestRunner(
+              verbosity=2, resultclass=CaptureTimeouts
+          ).run(unittest.defaultTestLoader.loadTestsFromNames(names))
+          assert result.testsRun == 2
+          assert len(result.errors) == 2 and len(result.failures) == 2
+          assert not result.skipped
+          assert all(test.id().startswith(names[0]) for test, _ in result.errors)
+          assert all(test.id().startswith(names[1]) for test, _ in result.failures)
+          assert all("subprocess.TimeoutExpired:" in detail for _, detail in result.errors)
+          assert len(result.timeouts) == 2
+          for test_id, output, stderr in result.timeouts:
+              lines = output.splitlines()
+              assert lines.count("READY") == 1, (test_id, lines)
+              assert sum(line.startswith("DONE|") for line in lines) == 1, (test_id, lines)
+              print(test_id, "READY=1 DONE=1 before shutdown timeout", "stderr:", repr(stderr))
+          print("Confirmed two dependent-finalizer shutdown timeouts and two shared-Context ownership failures on prior production.")
+          PY_CHECK
+
+      - name: Verify direct task native finalizer and bound callback regressions
+        run: |
+          git show ad74878662833f14549d5b1be40798eea317a4e3:src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
+          python - <<'PY_CHECK'
+          import sys
+          import unittest
+          sys.path.insert(0, "src/python")
+          prefix = "worker_loop_test.TestPersistentWorkerLoop."
+          names = [
+              "test_preserves_direct_provider_tasks_sharing_request_contexts",
+              "test_cancels_request_timers_bound_to_provider_tasks",
+              "test_task_bound_callbacks_keep_their_scheduling_context",
+              "test_drains_native_provider_generator_finalizers",
+              "test_preserves_user_scheduled_generator_close_cancellation",
+              "test_threadsafe_callbacks_preserve_audit_hook_restrictions",
+          ]
+          result = unittest.TextTestRunner(verbosity=2).run(
+              unittest.defaultTestLoader.loadTestsFromNames([prefix + name for name in names])
+          )
+          assert result.testsRun == 6 and len(result.failures) == 16
+          assert not result.errors and not result.skipped
+          counts = [
+              sum(test.id().startswith(prefix + name) for test, _ in result.failures)
+              for name in names
+          ]
+          assert counts == [4, 2, 2, 8, 0, 0], counts
+          print("Confirmed 16 assertion failures and 10 passing controls with the same final tests on ad748 production.")
+          PY_CHECK
+
+      - name: Verify native finalizer and manual submission controls on earlier production
+        run: |
+          git show f588ab1adec7a1927f774508c0e89fbcb358bc93:src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
+          python - <<'PY_CHECK'
+          import sys
+          import unittest
+          sys.path.insert(0, "src/python")
+          prefix = "worker_loop_test.TestPersistentWorkerLoop."
+          names = [
+              "test_drains_native_provider_generator_finalizers",
+              "test_preserves_user_scheduled_generator_close_cancellation",
+              "test_threadsafe_callbacks_preserve_audit_hook_restrictions",
+          ]
+          result = unittest.TextTestRunner(verbosity=2).run(
+              unittest.defaultTestLoader.loadTestsFromNames([prefix + name for name in names])
+          )
+          assert result.testsRun == 3 and result.wasSuccessful() and not result.skipped
+          print("Confirmed all 14 native-finalizer, manual-submission and audit controls pass on f588 production.")
+          PY_CHECK
+
       - name: Restore and verify exact source
         if: always()
         run: |
@@ -503,3 +596,4 @@ jobs:
           git diff --exit-code
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+
