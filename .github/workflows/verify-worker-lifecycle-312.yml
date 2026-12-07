@@ -16,16 +16,16 @@ jobs:
     permissions:
       contents: read
     env:
-      SOURCE_SHA: a1c9e57f4f598a75bf3993b9c3f5580cb8237633
-      SOURCE_TREE: 7b81a59fd9e197b42b24893a55a0062f1a256105
+      SOURCE_SHA: 3962291171534f75fb9f613ef605f9e35b8543b5
+      SOURCE_TREE: 39a8f0d33f76499b54327c0e6bf5f03bbe8d337c
       PYTHONDONTWRITEBYTECODE: '1'
       PROMPTFOO_ENABLE_OTEL: 'false'
     steps:
       - name: Checkout exact source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: a1c9e57f4f598a75bf3993b9c3f5580cb8237633
-          fetch-depth: 7
+          ref: 3962291171534f75fb9f613ef605f9e35b8543b5
+          fetch-depth: 8
           persist-credentials: false
 
       - name: Verify source identity
@@ -275,6 +275,27 @@ jobs:
               print(test_id, "READY=1", "DONE=" + str(done_counts[-1]))
           assert sorted(done_counts) == [1, 1, 2], done_counts
           print("Confirmed request-owned generator and callback assertions plus shutdown timeouts on prior production.")
+          PY
+
+      - name: Verify dropped-generator finalization against prior production
+        run: |
+          git show a1c9e57f4f598a75bf3993b9c3f5580cb8237633:src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
+          python - <<'PY'
+          import sys
+          import unittest
+          sys.path.insert(0, "src/python")
+          name = (
+              "worker_loop_test.TestPersistentWorkerLoop."
+              "test_dropped_request_generators_finalize_during_the_request"
+          )
+          result = unittest.TextTestRunner(verbosity=2).run(
+              unittest.defaultTestLoader.loadTestsFromName(name)
+          )
+          assert result.testsRun == 1 and len(result.failures) == 1
+          assert not result.errors and not result.skipped
+          assert result.failures[0][0].id() == name
+          assert "release timed out" in result.failures[0][1]
+          print("Confirmed the strong registry delays generator finalization until shutdown.")
           PY
 
       - name: Restore and verify exact source
