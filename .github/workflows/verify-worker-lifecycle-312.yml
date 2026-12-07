@@ -12,20 +12,20 @@ jobs:
   verify:
     name: Verify exact worker source on Python 3.12
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
     permissions:
       contents: read
     env:
-      SOURCE_SHA: 45f4f8bd8fbb7a3d59725dc488c2864e8263e78b
-      SOURCE_TREE: a7289ff92a975165fb8185c04491b04ef69ad06e
+      SOURCE_SHA: eedb124e80aa9778cd142995bc1fff2e6e685d7c
+      SOURCE_TREE: 6bc76918fd206ab26ebd3fafe23e4c8ef2ff490b
       PYTHONDONTWRITEBYTECODE: '1'
       PROMPTFOO_ENABLE_OTEL: 'false'
     steps:
       - name: Checkout exact source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 45f4f8bd8fbb7a3d59725dc488c2864e8263e78b
-          fetch-depth: 13
+          ref: eedb124e80aa9778cd142995bc1fff2e6e685d7c
+          fetch-depth: 20
           persist-credentials: false
 
       - name: Verify source identity
@@ -413,7 +413,12 @@ jobs:
           source = Path("src/python/persistent_wrapper.py")
           original = source.read_text(encoding="utf-8")
           guarded = (
-              "                if not _cancel_request_callbacks(loop):\n"
+              "                if _cancel_request_callbacks(loop):\n"
+              "                    # Released callback arguments can create cleanup that relies\n"
+              "                    # on an existing I/O watcher. Drain that work first.\n"
+              "                    await asyncio.sleep(0)\n"
+              "                    continue\n"
+              "                if not _cancel_request_io_watchers(loop):\n"
               "                    return\n"
               "                # Cancelling a handle can release arguments whose finalizers create\n"
               "                # more request work. Drain that work before reaching the fixed point.\n"
@@ -587,6 +592,140 @@ jobs:
           )
           assert result.testsRun == 3 and result.wasSuccessful() and not result.skipped
           print("Confirmed all 14 native-finalizer, manual-submission and audit controls pass on f588 production.")
+          PY_CHECK
+
+      - name: Verify request I/O watcher cleanup against prior production
+        run: |
+          git show 45f4f8bd8fbb7a3d59725dc488c2864e8263e78b:src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
+          python - <<'PY_CHECK'
+          import sys
+          import unittest
+          sys.path.insert(0, "src/python")
+
+          class CaptureCases(unittest.TextTestResult):
+              def __init__(self, *args, **kwargs):
+                  super().__init__(*args, **kwargs)
+                  self.cases = []
+                  self.subtested = set()
+
+              def addSubTest(self, test, subtest, err):
+                  self.subtested.add(test.id())
+                  status = "pass" if err is None else (
+                      "fail" if issubclass(err[0], test.failureException) else "error"
+                  )
+                  self.cases.append((test._testMethodName, status))
+                  super().addSubTest(test, subtest, err)
+
+              def addSuccess(self, test):
+                  if test.id() not in self.subtested:
+                      self.cases.append((test._testMethodName, "pass"))
+                  super().addSuccess(test)
+
+          prefix = "worker_loop_test.TestPersistentWorkerLoop."
+          names = [
+              "test_removes_request_io_watchers_before_provider_exit",
+              "test_preserves_provider_io_method_replacements",
+              "test_unregisters_cancelled_request_io_watchers",
+              "test_drains_argument_cleanup_before_removing_dependent_io_watchers",
+              "test_preserves_unsupported_public_io_registration_errors",
+          ]
+          result = unittest.TextTestRunner(
+              verbosity=2, resultclass=CaptureCases
+          ).run(unittest.defaultTestLoader.loadTestsFromNames([prefix + name for name in names]))
+          assert result.testsRun == 5 and len(result.failures) == 11
+          assert not result.errors and not result.skipped
+          assert len(result.cases) == 17
+          failures = [
+              sum(method == name and status == "fail" for method, status in result.cases)
+              for name in names
+          ]
+          controls = [
+              sum(method == name and status == "pass" for method, status in result.cases)
+              for name in names
+          ]
+          assert failures == [4, 2, 4, 1, 0], failures
+          assert controls == [4, 0, 0, 1, 1], controls
+          print("Confirmed 11 I/O registration assertion failures and 6 passing provider/error controls with the same final tests on 45f4 production.")
+          PY_CHECK
+
+      - name: Verify cancelled executor jobs and compatibility controls against prior production
+        run: |
+          git show 45f4f8bd8fbb7a3d59725dc488c2864e8263e78b:src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
+          python - <<'PY_CHECK'
+          import subprocess
+          import sys
+          import unittest
+          sys.path.insert(0, "src/python")
+
+          class CaptureTimeouts(unittest.TextTestResult):
+              def __init__(self, *args, **kwargs):
+                  super().__init__(*args, **kwargs)
+                  self.timeouts = []
+                  self.passed = set()
+
+              def capture_timeout(self, test, err):
+                  if err is not None and isinstance(err[1], subprocess.TimeoutExpired):
+                      def decode(value):
+                          return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value or ""
+                      params = dict(getattr(test, "params", {}))
+                      self.timeouts.append((
+                          test.id(), params,
+                          decode(err[1].stdout), decode(err[1].stderr),
+                      ))
+
+              def addError(self, test, err):
+                  self.capture_timeout(test, err)
+                  super().addError(test, err)
+
+              def addSubTest(self, test, subtest, err):
+                  self.capture_timeout(subtest, err)
+                  super().addSubTest(test, subtest, err)
+
+              def addSuccess(self, test):
+                  self.passed.add(test.id())
+                  super().addSuccess(test)
+
+          prefix = "worker_loop_test.TestPersistentWorkerLoop."
+          names = [
+              "test_drains_executor_jobs_after_request_future_cancellation",
+              "test_drains_executor_with_pending_cancellation_callbacks",
+              "test_preserves_executor_queued_cancellation_and_exception_delivery",
+              "test_consumes_private_executor_errors_before_cleanup_callbacks",
+              "test_preserves_process_executor_callable_and_future_contract",
+              "test_restores_executor_bridge_after_overlapping_submissions",
+          ]
+          result = unittest.TextTestRunner(
+              verbosity=2, resultclass=CaptureTimeouts
+          ).run(unittest.defaultTestLoader.loadTestsFromNames([prefix + name for name in names]))
+          assert result.testsRun == 6 and len(result.errors) == 5
+          assert not result.failures and not result.skipped
+          assert all("subprocess.TimeoutExpired:" in detail for _, detail in result.errors)
+          counts = [
+              sum(test.id().startswith(prefix + name) for test, _ in result.errors)
+              for name in names
+          ]
+          assert counts == [3, 2, 0, 0, 0, 0], counts
+          assert result.passed == {prefix + name for name in names[2:]}, result.passed
+          assert len(result.timeouts) == 5
+          expected_cases = {
+              (names[0], "executor_mode", "lazy default"),
+              (names[0], "executor_mode", "provider default"),
+              (names[0], "executor_mode", "custom"),
+              (names[1], "cancel_mode", "before cleanup"),
+              (names[1], "cancel_mode", "before return"),
+          }
+          actual_cases = set()
+          for test_id, params, output, stderr in result.timeouts:
+              method = next(name for name in names[:2] if test_id.startswith(prefix + name))
+              key = "executor_mode" if method == names[0] else "cancel_mode"
+              actual_cases.add((method, key, params.get(key)))
+              lines = output.splitlines()
+              assert lines.count("READY") == 1, (test_id, lines)
+              assert sum(line.startswith("DONE|") for line in lines) == 1, (test_id, lines)
+              assert not stderr, (test_id, stderr)
+              print(test_id, "READY=1 DONE=1 before shutdown timeout; stderr empty")
+          assert actual_cases == expected_cases, actual_cases
+          print("Confirmed five executor shutdown timeouts after successful responses and four passing compatibility control methods on 45f4 production.")
           PY_CHECK
 
       - name: Restore and verify exact source
