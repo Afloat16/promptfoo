@@ -16,16 +16,16 @@ jobs:
     permissions:
       contents: read
     env:
-      SOURCE_SHA: 28798fcfe111a3998987688011a7379d693e3165
-      SOURCE_TREE: 8e1f7788c32614716c71e5d053cd5e140e6284ee
+      SOURCE_SHA: d98824e7d7f7433fc9c02c2f553af313bb8b9b99
+      SOURCE_TREE: e3d32c4689cac512c0609170c72597c3d2213f85
       PYTHONDONTWRITEBYTECODE: '1'
       PROMPTFOO_ENABLE_OTEL: 'false'
     steps:
       - name: Checkout exact source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 28798fcfe111a3998987688011a7379d693e3165
-          fetch-depth: 9
+          ref: d98824e7d7f7433fc9c02c2f553af313bb8b9b99
+          fetch-depth: 10
           persist-credentials: false
 
       - name: Verify source identity
@@ -345,6 +345,99 @@ jobs:
           assert not result.errors and not result.skipped
           assert all(test.id().startswith(name) for test, _ in result.failures)
           print("Confirmed queued request timers and threadsafe callbacks survive until provider exit on prior production.")
+          PY
+
+      - name: Verify cleanup ordering and registry races against prior production
+        run: |
+          git show 28798fcfe111a3998987688011a7379d693e3165:src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
+          python - <<'PY'
+          import subprocess
+          import sys
+          import unittest
+          sys.path.insert(0, "src/python")
+
+          class CaptureTimeouts(unittest.TextTestResult):
+              def __init__(self, *args, **kwargs):
+                  super().__init__(*args, **kwargs)
+                  self.timeout_outputs = []
+
+              def capture_timeout(self, test, err):
+                  if err is not None and isinstance(err[1], subprocess.TimeoutExpired):
+                      output = err[1].stdout or b""
+                      text = (
+                          output.decode("utf-8", errors="replace")
+                          if isinstance(output, bytes)
+                          else output
+                      )
+                      self.timeout_outputs.append((test.id(), text))
+
+              def addError(self, test, err):
+                  self.capture_timeout(test, err)
+                  super().addError(test, err)
+
+              def addSubTest(self, test, subtest, err):
+                  self.capture_timeout(subtest, err)
+                  super().addSubTest(test, subtest, err)
+
+          prefix = "worker_loop_test.TestPersistentWorkerLoop."
+          resolver = prefix + "test_finalizers_can_await_previously_scheduled_request_callbacks"
+          registry = prefix + "test_threadsafe_request_callbacks_serialize_registry_updates"
+          result = unittest.TextTestRunner(
+              verbosity=2, resultclass=CaptureTimeouts
+          ).run(unittest.defaultTestLoader.loadTestsFromNames([resolver, registry]))
+          assert result.testsRun == 2
+          assert len(result.failures) == 4 and len(result.errors) == 4
+          assert not result.skipped
+          assert all(test.id().startswith(registry) for test, _ in result.failures)
+          assert all(
+              test.id().startswith(resolver) and "subprocess.TimeoutExpired:" in detail
+              for test, detail in result.errors
+          )
+          assert len(result.timeout_outputs) == 4
+          for test_id, output in result.timeout_outputs:
+              lines = output.splitlines()
+              assert lines.count("READY") == 1, (test_id, lines)
+              assert sum(line.startswith("DONE|") for line in lines) == 1, (test_id, lines)
+              print(test_id, "READY=1 DONE=1 before shutdown timeout")
+          print("Confirmed four finalizer shutdown timeouts and four registry race failures on prior production.")
+          PY
+
+      - name: Verify callback argument finalizers with a focused mutation
+        run: |
+          git restore --source="$SOURCE_SHA" -- src/python/persistent_wrapper.py
+          python - <<'PY'
+          from pathlib import Path
+          import sys
+          import unittest
+          sys.path.insert(0, "src/python")
+          source = Path("src/python/persistent_wrapper.py")
+          original = source.read_text(encoding="utf-8")
+          guarded = (
+              "                if not _cancel_request_callbacks(loop):\n"
+              "                    return\n"
+              "                # Cancelling a handle can release arguments whose finalizers create\n"
+              "                # more request work. Drain that work before reaching the fixed point.\n"
+              "                continue\n"
+          )
+          assert original.count(guarded) == 1
+          source.write_text(
+              original.replace(
+                  guarded,
+                  "                _cancel_request_callbacks(loop)\n                return\n",
+              ),
+              encoding="utf-8",
+          )
+          name = (
+              "worker_loop_test.TestPersistentWorkerLoop."
+              "test_drains_request_work_created_when_discarding_callbacks"
+          )
+          result = unittest.TextTestRunner(verbosity=2).run(
+              unittest.defaultTestLoader.loadTestsFromName(name)
+          )
+          assert result.testsRun == 1 and len(result.failures) == 2
+          assert not result.errors and not result.skipped
+          assert all(test.id().startswith(name) for test, _ in result.failures)
+          print("Confirmed both callback-argument finalizer regressions without the final cleanup loop.")
           PY
 
       - name: Restore and verify exact source
