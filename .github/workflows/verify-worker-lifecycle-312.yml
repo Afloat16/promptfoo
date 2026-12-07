@@ -16,15 +16,15 @@ jobs:
     permissions:
       contents: read
     env:
-      SOURCE_SHA: b99f277a11b623476dbb2b6b2f3ae729ee6550a0
-      SOURCE_TREE: d4090892852e814dc6137efb0a50650ed05c41bb
+      SOURCE_SHA: 0e0d1f93aaaff03325beb5ed2b37f371b3979133
+      SOURCE_TREE: f4abf1e53282aea01891e40c67d950dc9f2f4558
       PYTHONDONTWRITEBYTECODE: '1'
       PROMPTFOO_ENABLE_OTEL: 'false'
     steps:
       - name: Checkout exact source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: b99f277a11b623476dbb2b6b2f3ae729ee6550a0
+          ref: 0e0d1f93aaaff03325beb5ed2b37f371b3979133
           fetch-depth: 4
           persist-credentials: false
 
@@ -85,6 +85,40 @@ jobs:
               len(result.failures), len(result.errors)
           )
           print("Confirmed both provider exit regressions on prior production.")
+          PY
+
+      - name: Verify request ownership and dynamic registration against prior production
+        run: |
+          git show b99f277a11b623476dbb2b6b2f3ae729ee6550a0:src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
+          python - <<'PY'
+          import sys
+          import unittest
+          sys.path.insert(0, "src/python")
+          prefix = "worker_loop_test.TestPersistentWorkerLoop."
+          names = [
+              prefix + "test_borrowed_loop_drains_request_tasks_and_preserves_provider_work",
+              prefix + "test_preserves_loop_registered_during_a_sync_handler",
+              prefix + "test_keeps_a_task_factory_replaced_by_the_provider",
+          ]
+          result = unittest.TextTestRunner(verbosity=2).run(
+              unittest.defaultTestLoader.loadTestsFromNames(names)
+          )
+          errors = result.errors
+          assert result.testsRun == 3 and len(errors) == 3, (
+              result.testsRun, len(errors)
+          )
+          assert not result.failures and not result.skipped
+          borrowed = [
+              detail for test, detail in errors
+              if "test_borrowed_loop_drains_request_tasks" in str(test)
+          ]
+          dynamic = [
+              detail for test, detail in errors
+              if "test_preserves_loop_registered_during_a_sync_handler" in str(test)
+          ]
+          assert len(borrowed) == 1 and "subprocess.TimeoutExpired:" in borrowed[0]
+          assert len(dynamic) == 2 and all("FileNotFoundError:" in item for item in dynamic)
+          print("Confirmed prior shutdown timeout and both missing provider exit flushes; factory control passed.")
           PY
 
       - name: Restore and verify exact source
