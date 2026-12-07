@@ -16,16 +16,16 @@ jobs:
     permissions:
       contents: read
     env:
-      SOURCE_SHA: 6a45d818c538c78eaeb3494c5eb4d496aa66c069
-      SOURCE_TREE: 2e846c8e89c1267b87a168b5261a68360d5c7fdb
+      SOURCE_SHA: fd44644a1ff7d4d36e7651efa3314a5e6646c35d
+      SOURCE_TREE: 6aeb271475f640ce1305ca92bd2b262bfe88b83f
       PYTHONDONTWRITEBYTECODE: '1'
       PROMPTFOO_ENABLE_OTEL: 'false'
     steps:
       - name: Checkout exact source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 6a45d818c538c78eaeb3494c5eb4d496aa66c069
-          fetch-depth: 5
+          ref: fd44644a1ff7d4d36e7651efa3314a5e6646c35d
+          fetch-depth: 6
           persist-credentials: false
 
       - name: Verify source identity
@@ -97,16 +97,15 @@ jobs:
           prefix = "worker_loop_test.TestPersistentWorkerLoop."
           names = [
               prefix + "test_borrowed_loop_drains_request_tasks_and_preserves_provider_work",
-              prefix + "test_keeps_a_task_factory_replaced_by_the_provider",
           ]
           result = unittest.TextTestRunner(verbosity=2).run(
               unittest.defaultTestLoader.loadTestsFromNames(names)
           )
-          assert result.testsRun == 2 and len(result.errors) == 1
+          assert result.testsRun == 1 and len(result.errors) == 1
           assert not result.failures and not result.skipped
           test, detail = result.errors[0]
           assert test.id() == names[0] and "subprocess.TimeoutExpired:" in detail
-          print("Confirmed prior borrowed-loop shutdown timeout; factory replacement control passed.")
+          print("Confirmed prior borrowed-loop shutdown timeout with the current regression test.")
           PY
 
       - name: Verify synchronous provider regressions against prior production
@@ -130,6 +129,94 @@ jobs:
           assert not result.errors and not result.skipped
           assert {test.id() for test, _ in result.failures} == set(names)
           print("Confirmed all four synchronous-provider regressions as assertion failures on prior production.")
+          PY
+
+      - name: Verify pending child watcher warning against prior production
+        run: |
+          git show 6a45d818c538c78eaeb3494c5eb4d496aa66c069:src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
+          python - <<'PY'
+          import sys
+          import unittest
+          sys.path.insert(0, "src/python")
+          name = (
+              "worker_loop_test.TestPersistentWorkerLoop."
+              "test_preserves_pending_child_watcher_handlers_with_warnings_as_errors"
+          )
+          result = unittest.TextTestRunner(verbosity=2).run(
+              unittest.defaultTestLoader.loadTestsFromName(name)
+          )
+          assert result.testsRun == 1 and len(result.failures) == 1
+          assert not result.errors and not result.skipped
+          print("Confirmed the pending-child detach warning regression on prior production.")
+          PY
+
+      - name: Verify dynamic factory cleanup against prior production
+        run: |
+          git show 6a45d818c538c78eaeb3494c5eb4d496aa66c069:src/python/persistent_wrapper.py > src/python/persistent_wrapper.py
+          python - <<'PY'
+          import subprocess
+          import sys
+          import unittest
+          sys.path.insert(0, "src/python")
+
+          class CaptureTimeout(unittest.TextTestResult):
+              timeout_stdout = None
+
+              def addError(self, test, err):
+                  if isinstance(err[1], subprocess.TimeoutExpired):
+                      output = err[1].stdout or b""
+                      self.timeout_stdout = (
+                          output.decode("utf-8", errors="replace")
+                          if isinstance(output, bytes)
+                          else output
+                      )
+                  super().addError(test, err)
+
+          name = (
+              "worker_loop_test.TestPersistentWorkerLoop."
+              "test_drains_request_tasks_created_after_a_factory_replacement"
+          )
+          result = unittest.TextTestRunner(
+              verbosity=2, resultclass=CaptureTimeout
+          ).run(unittest.defaultTestLoader.loadTestsFromName(name))
+          assert result.testsRun == 1 and len(result.errors) == 1
+          assert not result.failures and not result.skipped
+          assert result.errors[0][0].id() == name
+          assert "subprocess.TimeoutExpired:" in result.errors[0][1]
+          assert result.timeout_stdout is not None
+          lines = result.timeout_stdout.splitlines()
+          assert lines.count("READY") == 1, lines
+          assert sum(line.startswith("DONE|") for line in lines) == 1, lines
+          print("Confirmed a factory-replacement shutdown timeout after READY and a completed response.")
+          PY
+
+      - name: Verify legacy executor guard regression with a focused mutation
+        run: |
+          git restore --source="$SOURCE_SHA" -- src/python/persistent_wrapper.py
+          python - <<'PY'
+          from pathlib import Path
+          import sys
+          import unittest
+          sys.path.insert(0, "src/python")
+          source = Path("src/python/persistent_wrapper.py")
+          original = source.read_text(encoding="utf-8")
+          guarded = "    if shutdown_executor is not None:\n        await shutdown_executor()\n"
+          assert original.count(guarded) == 1
+          source.write_text(
+              original.replace(guarded, "    await shutdown_executor()\n"),
+              encoding="utf-8",
+          )
+          name = (
+              "worker_loop_test.TestPersistentWorkerLoop."
+              "test_shuts_down_a_loop_without_executor_shutdown_support"
+          )
+          result = unittest.TextTestRunner(verbosity=2).run(
+              unittest.defaultTestLoader.loadTestsFromName(name)
+          )
+          assert result.testsRun == 1 and len(result.failures) == 1
+          assert not result.errors and not result.skipped
+          assert "TypeError: 'NoneType' object is not callable" in result.failures[0][1]
+          print("Confirmed the legacy-loop regression exercises the optional executor guard.")
           PY
 
       - name: Restore and verify exact source
