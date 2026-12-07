@@ -1,5 +1,5 @@
 # Publish on validation/20261207-worker-cleanup-dependencies as a normal child of
-# 73497d5717c35c398d33ff795642ab8a7d07268b. Replace every remaining placeholder.
+# a7e4740d31b90e863c7dd4c72a260eba0810ccbf.
 name: Python 3.12 task creation and GC verification
 
 on:
@@ -18,11 +18,11 @@ jobs:
     permissions:
       contents: read
     env:
-      SOURCE_SHA: 45a669c6f60e597c8c111a2c786f5e84b99cda5a
-      SOURCE_TREE: 20ed21f4f5dbd6b1a564b12fe8d4f20e7046f0fa
-      SOURCE_PARENTS: '0efb1b93dae5c52612014bb590ae57e6a9bae3bd 7329df09858f033974ec1ee63fb51e5fcc19e90a'
+      SOURCE_SHA: 39c7b3e24ad91a8fcc2936390961f936d2dbc62d
+      SOURCE_TREE: eb23b882ff97679090178fe3ed271a05e998e770
+      SOURCE_PARENTS: '45a669c6f60e597c8c111a2c786f5e84b99cda5a'
       PRODUCTION_SHA256: 343438e26475ce2ffea0d5f936e72751bfc0914a0e680048235f503ea043c251
-      TEST_SHA256: aaaed785746704068fb58c0c07483b4bc3b4116fb8188a80bc7ffd845f876d0d
+      TEST_SHA256: 0c0985fda1e8c3411b98b0c0c06c7d6340c650fe452b36d82dca8072da34e771
       BASE_SHA: 0efb1b93dae5c52612014bb590ae57e6a9bae3bd
       PYTHONDONTWRITEBYTECODE: '1'
       PROMPTFOO_ENABLE_OTEL: 'false'
@@ -30,7 +30,7 @@ jobs:
       - name: Checkout exact source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 45a669c6f60e597c8c111a2c786f5e84b99cda5a
+          ref: 39c7b3e24ad91a8fcc2936390961f936d2dbc62d
           fetch-depth: 3
           persist-credentials: false
 
