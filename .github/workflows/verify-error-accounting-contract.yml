@@ -1,0 +1,70 @@
+name: Error accounting contract verification
+
+on:
+  push:
+    branches:
+      - validation/20261208-error-accounting-5149ed5
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify explicit error accounting contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      SOURCE_SHA: 5149ed5c636bcb754595465613070597cbefe714
+      SOURCE_TREE: 0a14cb4828296074443caec459d3fcb78a49aa1a
+      BASE_SHA: 1d8191a91720337525b9272c91cd00b83f2524d4
+      PROMPTFOO_ENABLE_OTEL: 'false'
+    steps:
+      - name: Checkout exact source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 5149ed5c636bcb754595465613070597cbefe714
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Verify source identity and test-only diff
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          test "$(git rev-parse HEAD^)" = "$BASE_SHA"
+          test "$(git diff --name-only "$BASE_SHA" "$SOURCE_SHA")" = "test/evaluator/simulatedUserErrorAccountingContract.test.ts"
+          test -z "${DISABLE_PRECOMMIT_LINT:-}"
+
+      - name: Use repository Node version
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Use repository npm version
+        run: npm install -g npm@11.11.0 --registry=https://registry.npmjs.org/
+
+      - name: Install locked dependencies and hooks
+        run: npm ci --registry=https://registry.npmjs.org/
+
+      - name: Run actual pre-commit hook on the test diff
+        run: |
+          git reset --soft "$BASE_SHA"
+          hook_status=0
+          bash .husky/pre-commit || hook_status=$?
+          diff_status=0
+          git diff --exit-code "$SOURCE_SHA" || diff_status=$?
+          git reset --soft "$SOURCE_SHA"
+          test "$hook_status" -eq 0
+          test "$diff_status" -eq 0
+
+      - name: Run explicit accounting contracts and related regressions
+        run: npx vitest run test/evaluator/simulatedUserErrorAccountingContract.test.ts test/evaluator/simulatedUserErrorPrefix.test.ts test/evaluator/simulatedUserCompletedAggregate.test.ts test/evaluator/simulatedUserChildCosts.test.ts test/evaluator/chatSubclassPricingPause.test.ts test/test-hygiene.test.ts --reporter=verbose
+
+      - name: Verify exact source remains unchanged
+        if: always()
+        run: |
+          git diff --exit-code "$SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
