@@ -492,11 +492,32 @@ export class SimulatedUser implements ApiProvider {
     const reportedResponseScopes = new WeakMap<ProviderResponse, readonly object[]>();
     let retainedScopes: readonly object[] | undefined;
     let published = false;
+    let hasRetainedTarget = false;
+    const publishCompletedUserUsage = () => {
+      if (!hasRetainedTarget || !userTokenUsage) {
+        return;
+      }
+      onTargetResponse(prompt, {}, {
+        scopes: [responseScope],
+        aggregateOnly: true,
+        additionalUsage: {
+          scope: userUsageScope,
+          tokenUsage: structuredClone(userTokenUsage),
+          cached: allUserResponsesCached,
+        },
+      });
+    };
+    // The scheduler can finish its cancellation wait before an in-flight user
+    // request unwinds. Retain only already-completed generation and target work.
+    abortSignal?.addEventListener('abort', publishCompletedUserUsage, { once: true });
     const response = await withProviderCallExecutionContext(
       {
         ...executionContext,
         onTargetResponse: (targetPrompt, response, metadata) => {
           published = true;
+          if (!metadata?.aggregateOnly) {
+            hasRetainedTarget = true;
+          }
           if (metadata?.retains) {
             reportedResponseScopes.set(response, metadata.retains);
           } else {
@@ -506,6 +527,10 @@ export class SimulatedUser implements ApiProvider {
             ...metadata,
             scopes: [responseScope, ...(metadata?.scopes ?? [])],
           });
+          // A nested target may flush its completed snapshots after our abort listener.
+          if (abortSignal?.aborted) {
+            publishCompletedUserUsage();
+          }
         },
       },
       () =>
@@ -522,7 +547,16 @@ export class SimulatedUser implements ApiProvider {
             allUserResponsesCached &&= cached;
           },
         ),
-    );
+    )
+      .catch((error) => {
+        if (isCallerAbortError(error, abortSignal, { requireReasonMatch: true })) {
+          publishCompletedUserUsage();
+        }
+        throw error;
+      })
+      .finally(() => {
+        abortSignal?.removeEventListener('abort', publishCompletedUserUsage);
+      });
     if (published) {
       // Reconcile every returned conversation with its observed turns. An enclosing
       // strategy can be cancelled after this call has already completed.
