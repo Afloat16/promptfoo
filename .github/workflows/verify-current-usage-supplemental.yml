@@ -1,0 +1,112 @@
+name: Current simulated-user usage supplemental verification
+
+on:
+  push:
+    branches:
+      - validation/20261208-usage-supplemental-5381fa7
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify supplemental cases on current production
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      PRODUCTION_SHA: 5381fa7db9f34e2a2fc8dda9bab70d31d68700e1
+      PROMPTFOO_ENABLE_OTEL: 'false'
+    steps:
+      - name: Checkout verification branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Attest unchanged submitted production and tests
+        run: |
+          test "$(git rev-parse HEAD^)" = "$PRODUCTION_SHA"
+          node --input-type=module <<'JS_CHECK'
+          import assert from 'node:assert/strict';
+          import { execFileSync } from 'node:child_process';
+          const paths = execFileSync('git', ['diff', '--name-only', process.env.PRODUCTION_SHA, 'HEAD'], { encoding: 'utf8' }).trim().split('\n').sort();
+          assert.deepEqual(paths, [
+            '.github/workflows/verify-current-usage-supplemental.yml',
+            'test/evaluator/simulatedUserInterruptedUsage.test.ts',
+          ]);
+          console.log('All submitted production and existing test blobs are unchanged from ' + process.env.PRODUCTION_SHA);
+          JS_CHECK
+          test -z "${DISABLE_PRECOMMIT_LINT:-}"
+
+      - name: Use repository Node version
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Use current CI isolated npm installation
+        run: |
+          npm install --prefix "$RUNNER_TEMP/npm-cli" --ignore-scripts npm@11.12.0 --registry=https://registry.npmjs.org/
+          printf '%s\n' "$RUNNER_TEMP/npm-cli/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Install locked dependencies and hooks
+        run: npm ci --registry=https://registry.npmjs.org/
+
+      - name: Run original hook on the supplemental fixture
+        run: |
+          verification_sha="$(git rev-parse HEAD)"
+          git reset --soft "$PRODUCTION_SHA"
+          git reset "$PRODUCTION_SHA" -- .github/workflows/verify-current-usage-supplemental.yml
+          test "$(git diff --cached --name-only)" = "test/evaluator/simulatedUserInterruptedUsage.test.ts"
+          fixture_before="$(git hash-object test/evaluator/simulatedUserInterruptedUsage.test.ts)"
+          hook_status=0
+          bash .husky/pre-commit || hook_status=$?
+          git reset --soft "$verification_sha"
+          git reset "$verification_sha" -- .github/workflows/verify-current-usage-supplemental.yml
+          test "$hook_status" -eq 0
+          test "$(git hash-object test/evaluator/simulatedUserInterruptedUsage.test.ts)" = "$fixture_before"
+          git diff --exit-code HEAD
+
+      - name: Run supplemental and submitted user usage/accounting regressions
+        run: |
+          npx vitest run test/evaluator/simulatedUserInterruptedUsage.test.ts test/evaluator/simulatedUserUserUsagePause.test.ts test/evaluator/simulatedUserNestedTargetAccounting.test.ts test/evaluator/simulatedUserCompletedAggregate.test.ts test/evaluator/simulatedUserErrorPrefix.test.ts test/evaluator/simulatedUserChildCosts.test.ts test/evaluator/compositeErrorAggregatePause.test.ts test/providers/simulatedUserCancellation.test.ts test/providers/simulatedUser.test.ts test/providers/sequence.test.ts test/test-hygiene.test.ts --reporter=verbose
+
+      - name: Verify exact preceding-source failures and resumable/independent controls
+        run: |
+          git show "7c2126ca30716b5440d0e4280ba164583b58fb07":src/providers/simulatedUser.ts > src/providers/simulatedUser.ts
+          baseline_status=0
+          npx vitest run test/evaluator/simulatedUserInterruptedUsage.test.ts --bail=0 --reporter=json --outputFile="$RUNNER_TEMP/usage-baseline.json" || baseline_status=$?
+          test "$baseline_status" -eq 1
+          node --input-type=module <<'JS_CHECK'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const report = JSON.parse(readFileSync(process.env.RUNNER_TEMP + '/usage-baseline.json', 'utf8'));
+          const cases = report.testResults.flatMap(result => result.assertionResults);
+          const expectedFailures = new Set([
+            ...[false, true].flatMap(attacker =>
+              ['generated first turn', 'seeded history', 'cached generation'].map(name =>
+                `retains ${name} before the next user cancellation (attacker: ${attacker})`)),
+            ...[false, true].flatMap(attacker =>
+              [false, true].map(nested =>
+                `keeps prior generation while the next user body hangs (attacker: ${attacker}, nested: ${nested})`)),
+          ]);
+          const failures = cases.filter(test => test.status === 'failed');
+          console.log(JSON.stringify(cases.map(test => ({ name: test.title, status: test.status, failures: test.failureMessages })), null, 2));
+          assert.equal(cases.length, 16);
+          assert.deepEqual(new Set(failures.map(test => test.title)), expectedFailures);
+          assert.equal(cases.filter(test => test.status === 'passed').length, 6);
+          assert(failures.every(test => test.failureMessages.every(message => /expected|AssertionError/i.test(message))));
+          console.log('Confirmed ten usage assertion failures and six passing resumable/independent controls on the preceding production.');
+          JS_CHECK
+          git restore --source="$PRODUCTION_SHA" -- src/providers/simulatedUser.ts
+          git diff --exit-code HEAD
+
+      - name: Verify submitted source remains unchanged
+        if: always()
+        run: |
+          git restore --source="$PRODUCTION_SHA" -- src/providers/simulatedUser.ts
+          git diff --exit-code HEAD
+          git diff --exit-code "$PRODUCTION_SHA" HEAD -- src
+          test "$(git rev-parse HEAD^)" = "$PRODUCTION_SHA"
