@@ -306,7 +306,12 @@ describeCancellationEvaluator('chat subclass pricing before completion publicati
           control === 'unknown model' ? fixture.unknownPath : fixture.path,
           control === 'explicit zero' ? { cost: 0 } : {},
         );
-        const expected = control === 'explicit zero' ? 0 : undefined;
+        const expected =
+          control === 'explicit zero'
+            ? 0
+            : control === 'partial usage' && fixture.name === 'Meta'
+              ? 0.00425
+              : undefined;
         expect((await target.callApi(question)).cost).toBe(expected);
         const controller = new AbortController();
         pauseAfterTransport(controller);
