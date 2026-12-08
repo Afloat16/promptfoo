@@ -1,0 +1,109 @@
+name: Completed chat pricing verification
+
+on:
+  push:
+    branches:
+      - validation/20261208-chat-pricing-a9a6c69
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify exact completed chat pricing candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      SOURCE_SHA: a9a6c6982fbfd74556020a7aeaba72000c811019
+      SOURCE_TREE: 1977c13bd838a2cba4b838539f2f0668ba08ea94
+      BASE_SHA: 10827e9e6ffde446f003bf8b9d39d72b6c7ac644
+      PROMPTFOO_ENABLE_OTEL: 'false'
+    steps:
+      - name: Checkout exact source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: a9a6c6982fbfd74556020a7aeaba72000c811019
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Verify source identity and parent
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          test "$(git rev-parse HEAD^)" = "$BASE_SHA"
+          git diff --stat "$BASE_SHA" "$SOURCE_SHA"
+          test -z "${DISABLE_PRECOMMIT_LINT:-}"
+
+      - name: Use repository Node version
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Use repository npm version
+        run: npm install -g npm@11.11.0 --registry=https://registry.npmjs.org/
+
+      - name: Install locked dependencies and hooks
+        run: npm ci --registry=https://registry.npmjs.org/
+
+      - name: Run actual pre-commit hook on the candidate diff
+        run: |
+          git reset --soft "$BASE_SHA"
+          hook_status=0
+          bash .husky/pre-commit || hook_status=$?
+          diff_status=0
+          git diff --exit-code "$SOURCE_SHA" || diff_status=$?
+          git reset --soft "$SOURCE_SHA"
+          test "$hook_status" -eq 0
+          test "$diff_status" -eq 0
+
+      - name: Run pricing, cancellation, and hygiene regressions
+        run: |
+          npx vitest run test/evaluator/chatSubclassPricingPause.test.ts test/providers/hyperbolic/chat.test.ts test/providers/meta.test.ts test/evaluator/fireworksPause.test.ts test/evaluator/simulatedUserErrorPrefix.test.ts test/evaluator/simulatedUserCompletedAggregate.test.ts test/evaluator/simulatedUserChildCosts.test.ts test/test-hygiene.test.ts --reporter=verbose
+
+      - name: Prove the pricing regressions on unchanged parent production
+        run: |
+          git show "$BASE_SHA":src/providers/hyperbolic/chat.ts > src/providers/hyperbolic/chat.ts
+          git show "$BASE_SHA":src/providers/meta.ts > src/providers/meta.ts
+          baseline_status=0
+          npx vitest run test/evaluator/chatSubclassPricingPause.test.ts --reporter=json --outputFile="$RUNNER_TEMP/pricing-baseline.json" || baseline_status=$?
+          test "$baseline_status" -eq 1
+          node --input-type=module <<'JS_CHECK'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const report = JSON.parse(readFileSync(process.env.RUNNER_TEMP + '/pricing-baseline.json', 'utf8'));
+          const cases = report.testResults.flatMap(result => result.assertionResults);
+          const expectedFailures = new Set([
+            ...['Hyperbolic', 'Meta'].flatMap(name => [
+              ...['direct', 'simulation'].map(driver => `retains ${name} normal pricing through ${driver} delivery without replay`),
+              `prices ${name} while cache publication is pending`,
+              `prices ${name} before a completed tool callback pauses`,
+            ]),
+            'prices Meta prompt-cache reads before publishing a paused reply',
+          ]);
+          const failures = cases.filter(test => test.status === 'failed');
+          console.log(JSON.stringify(cases.map(test => ({ name: test.title, status: test.status, failures: test.failureMessages })), null, 2));
+          assert.equal(cases.length, 19);
+          assert.deepEqual(new Set(failures.map(test => test.title)), expectedFailures);
+          assert.equal(cases.filter(test => test.status === 'passed').length, 10);
+          assert(failures.every(test => test.failureMessages.every(message => /expected|AssertionError/i.test(message))));
+          console.log('Confirmed nine pricing assertion failures and ten passing controls on unchanged parent production.');
+          JS_CHECK
+          git restore --source="$SOURCE_SHA" -- src/providers/hyperbolic/chat.ts src/providers/meta.ts
+          git diff --exit-code "$SOURCE_SHA"
+
+      - name: Build source and app with original type checks
+        run: npm run build
+
+      - name: Run original full backend test suite
+        run: npm run test
+
+      - name: Verify exact source remains unchanged
+        if: always()
+        run: |
+          git restore --source="$SOURCE_SHA" -- src/providers/hyperbolic/chat.ts src/providers/meta.ts
+          git diff --exit-code "$SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
