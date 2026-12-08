@@ -28,7 +28,7 @@ import { hasUnpricedAzureResponsesToolUsage } from '../openai/billing';
 import { applyGpt6RequestRules, getGpt6ResponsesReasoning, getGpt6Variant } from '../openai/gpt6';
 import { getOpenAICompletionTokenDetails, resolveMaxToolIterations } from '../openai/util';
 import { ResponsesProcessor } from '../responses/index';
-import { getResponsesOutputText } from '../responses/stream';
+import { getResponsesOutputText, isRootFinalAnswer } from '../responses/stream';
 import {
   buildChatSpanContext,
   emitTurnMarkerSpan,
@@ -1217,6 +1217,7 @@ export class AzureFoundryAgentProvider extends AzureGenericProvider {
     let costComplete = true;
     let usageComplete = true;
     let completedModelAccounting: ProviderResponse | undefined;
+    let completedResponse: ProviderResponse | undefined;
     let observingCallbacks = true;
     const completedCallbacks: Array<
       | {
@@ -1316,6 +1317,80 @@ export class AzureFoundryAgentProvider extends AzureGenericProvider {
                 metadata: { responseId: response.id },
               }),
             );
+            // Before asynchronous processing, only normalize the plain message
+            // shape whose output is already determined. Other output kinds still
+            // need the response processor; an unexecuted tool call is not an answer.
+            let text: string | undefined =
+              !this.responseFailureMessage(response) && response.output.length > 0 ? '' : undefined;
+            const annotations: unknown[] = [];
+            for (const item of response.output) {
+              if (text === undefined) {
+                break;
+              }
+              if (item?.type === 'reasoning') {
+                if (body.multi_agent?.enabled === true || !item.summary?.length) {
+                  continue;
+                }
+                if (
+                  !Array.isArray(item.summary) ||
+                  item.summary.some((part) => typeof part.text !== 'string')
+                ) {
+                  text = undefined;
+                  break;
+                }
+                const content = 'Reasoning: ' + item.summary.map((part) => part.text).join('\n');
+                text += text ? '\n' + content : content;
+                continue;
+              }
+              if (
+                item?.type !== 'message' ||
+                item.role !== 'assistant' ||
+                !Array.isArray(item.content) ||
+                item.content.some(
+                  (part) => part?.type !== 'output_text' || typeof part.text !== 'string',
+                )
+              ) {
+                text = undefined;
+                break;
+              }
+              if (body.multi_agent?.enabled === true && !isRootFinalAnswer(item)) {
+                continue;
+              }
+              let content = '';
+              for (const part of item.content) {
+                if (part.type === 'output_text') {
+                  content += part.text;
+                  if (Array.isArray(part.annotations)) {
+                    annotations.push(...part.annotations);
+                  }
+                }
+              }
+              if (content) {
+                text += text ? '\n' + content : content;
+              }
+            }
+            if (text !== undefined) {
+              let output: unknown = text;
+              if (effectiveConfig.response_format?.type === 'json_schema') {
+                try {
+                  output = JSON.parse(text);
+                } catch {
+                  // Match normal response processing: keep text that is not valid JSON.
+                }
+              }
+              completedResponse = structuredClone({
+                ...completedModelAccounting,
+                output,
+                cached: false,
+                raw: annotations.length > 0 ? { ...response, annotations } : response,
+                metadata: {
+                  ...completedModelAccounting.metadata,
+                  model: response.model,
+                  responseStatus: response.status,
+                  ...(annotations.length > 0 && { annotations }),
+                },
+              });
+            }
           }
           emitTurnSpan(turnStartedAt, Date.now(), this.responseFailureMessage(response));
           return response;
@@ -1409,6 +1484,10 @@ export class AzureFoundryAgentProvider extends AzureGenericProvider {
           abortSignal,
         ),
       );
+      if (onCompletedTarget) {
+        // Prefer the complete normalized result before cache publication can pause.
+        completedResponse = structuredClone(result);
+      }
       if (useCache && !result.error) {
         try {
           const cache = await waitWithAbort(() => getCache(), abortSignal);
@@ -1433,13 +1512,17 @@ export class AzureFoundryAgentProvider extends AzureGenericProvider {
         completedModelAccounting &&
         isCallerAbortError(error, abortSignal, { requireReasonMatch: true })
       ) {
-        const toolCalls = completedCallbacks.flatMap((call) => (call ? [{ ...call }] : []));
-        if (toolCalls.length > 0) {
-          onCompletedTarget(prompt, {
-            ...completedModelAccounting,
-            output: toolCalls.map((call) => call.output).join('\n'),
-            metadata: { ...completedModelAccounting.metadata, toolCalls },
-          });
+        if (completedResponse) {
+          onCompletedTarget(prompt, completedResponse);
+        } else {
+          const toolCalls = completedCallbacks.flatMap((call) => (call ? [{ ...call }] : []));
+          if (toolCalls.length > 0) {
+            onCompletedTarget(prompt, {
+              ...completedModelAccounting,
+              output: toolCalls.map((call) => call.output).join('\n'),
+              metadata: { ...completedModelAccounting.metadata, toolCalls },
+            });
+          }
         }
       }
       // Cancellation rejects instead of returning a response; keep completed usage on its span.
