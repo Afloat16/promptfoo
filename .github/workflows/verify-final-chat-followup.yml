@@ -1,0 +1,86 @@
+name: Final chat follow-up validation
+
+on:
+  push:
+    branches:
+      - validation/20261208-chat-final-5149ed5
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify final four-file follow-up
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      SOURCE_SHA: 5149ed5c636bcb754595465613070597cbefe714
+      SOURCE_TREE: 0a14cb4828296074443caec459d3fcb78a49aa1a
+      BASE_SHA: 10827e9e6ffde446f003bf8b9d39d72b6c7ac644
+      UPSTREAM_BASE: e35f538687d832831bfd329b872cbf2478a216ad
+      PROMPTFOO_ENABLE_OTEL: 'false'
+    steps:
+      - name: Checkout exact source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 5149ed5c636bcb754595465613070597cbefe714
+          fetch-depth: 5
+          persist-credentials: false
+
+      - name: Verify exact source
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          test "$(git rev-parse HEAD^)" = "1d8191a91720337525b9272c91cd00b83f2524d4"
+          git diff --stat "$BASE_SHA" "$SOURCE_SHA"
+          test -z "${DISABLE_PRECOMMIT_LINT:-}"
+          git fetch --no-tags --depth=1 https://github.com/promptfoo/promptfoo.git "$UPSTREAM_BASE"
+          test "$(git rev-parse FETCH_HEAD)" = "$UPSTREAM_BASE"
+          git update-ref refs/remotes/origin/main "$UPSTREAM_BASE"
+
+      - name: Use repository Node version
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Use Style Check npm version
+        run: npm install -g npm@11.18.0 --registry=https://registry.npmjs.org/
+
+      - name: Install locked dependencies and hooks
+        run: npm ci --registry=https://registry.npmjs.org/
+
+      - name: Run original changed-file lint and formatting commands
+        run: |
+          npm run l
+          npm run f
+          git diff --exit-code "$SOURCE_SHA"
+
+      - name: Run actual pre-commit hook on all four changed files
+        run: |
+          git reset --soft "$BASE_SHA"
+          hook_status=0
+          bash .husky/pre-commit || hook_status=$?
+          diff_status=0
+          git diff --exit-code "$SOURCE_SHA" || diff_status=$?
+          git reset --soft "$SOURCE_SHA"
+          test "$hook_status" -eq 0
+          test "$diff_status" -eq 0
+
+      - name: Run original architecture, lint and unused-code gates
+        run: |
+          npm run architecture:check
+          npm run lint:ci
+          npm run knip -- --no-progress --reporter github-actions
+
+      - name: Run original full backend suite on final source
+        run: npm run test
+
+      - name: Verify exact source remains unchanged
+        if: always()
+        run: |
+          git diff --exit-code "$SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
