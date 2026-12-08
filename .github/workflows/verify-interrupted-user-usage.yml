@@ -1,0 +1,129 @@
+name: Interrupted user usage verification
+
+on:
+  push:
+    branches:
+      - validation/20261208-interrupted-usage-99b2e37
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify completed generation during cancellation
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      SOURCE_SHA: 99b2e374175f48f7672130716fbf47d337466bf8
+      SOURCE_TREE: 60fc2472671d9cc9b7245f6513fa350d82881698
+      BASE_SHA: 7c2126ca30716b5440d0e4280ba164583b58fb07
+      UPSTREAM_BASE: bcfe019906ba7dff3242d8a98b7e375d21586568
+      PROMPTFOO_ENABLE_OTEL: 'false'
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 99b2e374175f48f7672130716fbf47d337466bf8
+          fetch-depth: 4
+          persist-credentials: false
+
+      - name: Verify source identity and parent
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          test "$(git rev-parse HEAD^)" = "$BASE_SHA"
+          git diff --stat "$BASE_SHA" "$SOURCE_SHA"
+          test -z "${DISABLE_PRECOMMIT_LINT:-}"
+          git fetch --no-tags --depth=1 https://github.com/promptfoo/promptfoo.git "$UPSTREAM_BASE"
+          test "$(git rev-parse FETCH_HEAD)" = "$UPSTREAM_BASE"
+          git update-ref refs/remotes/origin/main "$UPSTREAM_BASE"
+
+      - name: Use repository Node version
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Use current CI isolated npm installation
+        run: |
+          npm install --prefix "$RUNNER_TEMP/npm-cli" --ignore-scripts npm@11.12.0 --registry=https://registry.npmjs.org/
+          printf '%s\n' "$RUNNER_TEMP/npm-cli/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Install locked dependencies and hooks
+        run: npm ci --registry=https://registry.npmjs.org/
+
+      - name: Run actual pre-commit hook on the candidate diff
+        run: |
+          git reset --soft "$BASE_SHA"
+          hook_status=0
+          bash .husky/pre-commit || hook_status=$?
+          diff_status=0
+          git diff --exit-code "$SOURCE_SHA" || diff_status=$?
+          git reset --soft "$SOURCE_SHA"
+          test "$hook_status" -eq 0
+          test "$diff_status" -eq 0
+
+      - name: Run original changed-file lint and formatting commands
+        run: |
+          npm run l
+          npm run f
+          git diff --exit-code "$SOURCE_SHA"
+
+      - name: Run interrupted usage and existing cancellation/accounting controls
+        run: |
+          for file in test/evaluator/simulatedUserInterruptedUsage.test.ts test/evaluator/simulatedUserCompletedAggregate.test.ts test/evaluator/simulatedUserErrorPrefix.test.ts test/evaluator/simulatedUserChildCosts.test.ts test/evaluator/compositeErrorAggregatePause.test.ts test/providers/simulatedUserCancellation.test.ts test/providers/simulatedUser.test.ts test/providers/sequence.test.ts test/test-hygiene.test.ts; do
+            test -f "$file"
+          done
+          npx vitest run test/evaluator/simulatedUserInterruptedUsage.test.ts test/evaluator/simulatedUserCompletedAggregate.test.ts test/evaluator/simulatedUserErrorPrefix.test.ts test/evaluator/simulatedUserChildCosts.test.ts test/evaluator/compositeErrorAggregatePause.test.ts test/providers/simulatedUserCancellation.test.ts test/providers/simulatedUser.test.ts test/providers/sequence.test.ts test/test-hygiene.test.ts --reporter=verbose
+
+      - name: Verify exact preceding-source failures and resumable/independent controls
+        run: |
+          git show "$BASE_SHA":src/providers/simulatedUser.ts > src/providers/simulatedUser.ts
+          baseline_status=0
+          npx vitest run test/evaluator/simulatedUserInterruptedUsage.test.ts --bail=0 --reporter=json --outputFile="$RUNNER_TEMP/usage-baseline.json" || baseline_status=$?
+          test "$baseline_status" -eq 1
+          node --input-type=module <<'JS_CHECK'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const report = JSON.parse(readFileSync(process.env.RUNNER_TEMP + '/usage-baseline.json', 'utf8'));
+          const cases = report.testResults.flatMap(result => result.assertionResults);
+          const expectedFailures = new Set([
+            ...[false, true].flatMap(attacker =>
+              ['generated first turn', 'seeded history', 'cached generation'].map(name =>
+                `retains ${name} before the next user cancellation (attacker: ${attacker})`)),
+            ...[false, true].flatMap(attacker =>
+              [false, true].map(nested =>
+                `keeps prior generation while the next user body hangs (attacker: ${attacker}, nested: ${nested})`)),
+          ]);
+          const failures = cases.filter(test => test.status === 'failed');
+          console.log(JSON.stringify(cases.map(test => ({ name: test.title, status: test.status, failures: test.failureMessages })), null, 2));
+          assert.equal(cases.length, 16);
+          assert.deepEqual(new Set(failures.map(test => test.title)), expectedFailures);
+          assert.equal(cases.filter(test => test.status === 'passed').length, 6);
+          assert(failures.every(test => test.failureMessages.every(message => /expected|AssertionError/i.test(message))));
+          console.log('Confirmed ten usage assertion failures and six passing resumable/independent controls on the preceding production.');
+          JS_CHECK
+          git restore --source="$SOURCE_SHA" -- src/providers/simulatedUser.ts
+          git diff --exit-code "$SOURCE_SHA"
+
+      - name: Run original architecture, lint and unused-code gates
+        run: |
+          npm run architecture:check
+          npm run lint:ci
+          npm run knip -- --no-progress --reporter github-actions
+
+      - name: Build source and app with original type checks
+        run: npm run build
+
+      - name: Run original full backend suite
+        run: npm run test
+
+      - name: Verify exact source remains unchanged
+        if: always()
+        run: |
+          git restore --source="$SOURCE_SHA" -- src/providers/simulatedUser.ts
+          git diff --exit-code "$SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
