@@ -1,0 +1,122 @@
+name: Foundry completed plain response verification
+
+on:
+  push:
+    branches:
+      - validation/20261208-foundry-plain-68abaf4
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify completed Foundry response retention
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      SOURCE_SHA: 68abaf4ef24fe32275cd8bde984d1195c4040df8
+      SOURCE_TREE: 7f88927e545ec0327c60fe306bacf690a8af594e
+      BASE_SHA: 9c6d584fc43043e2f09d2cf8c581e5ef0011da26
+      UPSTREAM_BASE: bcfe019906ba7dff3242d8a98b7e375d21586568
+      PROMPTFOO_ENABLE_OTEL: 'false'
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 68abaf4ef24fe32275cd8bde984d1195c4040df8
+          fetch-depth: 4
+          persist-credentials: false
+
+      - name: Verify source identity and parent
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          test "$(git rev-parse HEAD^)" = "$BASE_SHA"
+          git diff --stat "$BASE_SHA" "$SOURCE_SHA"
+          test -z "${DISABLE_PRECOMMIT_LINT:-}"
+          git fetch --no-tags --depth=1 https://github.com/promptfoo/promptfoo.git "$UPSTREAM_BASE"
+          test "$(git rev-parse FETCH_HEAD)" = "$UPSTREAM_BASE"
+          git update-ref refs/remotes/origin/main "$UPSTREAM_BASE"
+
+      - name: Use repository Node version
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Use current CI isolated npm installation
+        run: |
+          npm install --prefix "$RUNNER_TEMP/npm-cli" --ignore-scripts npm@11.12.0 --registry=https://registry.npmjs.org/
+          printf '%s\n' "$RUNNER_TEMP/npm-cli/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Install locked dependencies and hooks
+        run: npm ci --registry=https://registry.npmjs.org/
+
+      - name: Run actual pre-commit hook on the candidate diff
+        run: |
+          git reset --soft "$BASE_SHA"
+          hook_status=0
+          bash .husky/pre-commit || hook_status=$?
+          diff_status=0
+          git diff --exit-code "$SOURCE_SHA" || diff_status=$?
+          git reset --soft "$SOURCE_SHA"
+          test "$hook_status" -eq 0
+          test "$diff_status" -eq 0
+
+      - name: Run original changed-file lint and formatting commands
+        run: |
+          npm run l
+          npm run f
+          git diff --exit-code "$SOURCE_SHA"
+
+      - name: Run actual Foundry executor and completed-work regressions
+        run: |
+          for file in test/evaluator/foundryPlainPause.test.ts test/evaluator/foundryCallbackPause.test.ts test/providers/azure/foundry-agent.test.ts test/providers/azure/foundry-agent-responses.test.ts test/providers/azure/foundry-agent-sdk.test.ts test/providers/azure/foundry-agent-lifecycle.test.ts test/providers/azure/foundryProjectClient.test.ts test/test-hygiene.test.ts; do
+            test -f "$file"
+          done
+          npx vitest run test/evaluator/foundryPlainPause.test.ts test/evaluator/foundryCallbackPause.test.ts test/providers/azure/foundry-agent.test.ts test/providers/azure/foundry-agent-responses.test.ts test/providers/azure/foundry-agent-sdk.test.ts test/providers/azure/foundry-agent-lifecycle.test.ts test/providers/azure/foundryProjectClient.test.ts test/test-hygiene.test.ts --reporter=verbose
+
+      - name: Prove the exact preceding-source failures and unchanged controls
+        run: |
+          git show "$BASE_SHA":src/providers/azure/foundry-agent.ts > src/providers/azure/foundry-agent.ts
+          baseline_status=0
+          npx vitest run test/evaluator/foundryPlainPause.test.ts --bail=0 --reporter=json --outputFile="$RUNNER_TEMP/foundry-plain-baseline.json" || baseline_status=$?
+          test "$baseline_status" -eq 1
+          node --input-type=module <<'JS_CHECK'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const report = JSON.parse(readFileSync(process.env.RUNNER_TEMP + '/foundry-plain-baseline.json', 'utf8'));
+          const cases = report.testResults.flatMap(result => result.assertionResults);
+          const expectedFailures = new Set(["retains processing through simulation without replay or late mutation","retains processing through target helper without replay or late mutation","retains cache through simulation without replay or late mutation","retains cache through target helper without replay or late mutation","retains empty text without replay or late mutation","retains whitespace text without replay or late mutation","retains empty message content without replay or late mutation","retains JSON while processing without replay or late mutation","retains JSON while caching without replay or late mutation","retains normalized refusal while caching without replay or late mutation","retains message text over SDK convenience text without replay or late mutation","retains ignored reasoning before text without replay or late mutation","retains reasoning summary before text without replay or late mutation","retains root final answer with sidebands without replay or late mutation","retains zero configured cost without replay or late mutation","retains unknown model cost without replay or late mutation","prefers the completed final answer to earlier callback output"]);
+          const failures = cases.filter(test => test.status === 'failed');
+          console.log(JSON.stringify(cases.map(test => ({ name: test.title, status: test.status, failures: test.failureMessages })), null, 2));
+          assert.equal(cases.length, 23);
+          assert.deepEqual(new Set(failures.map(test => test.title)), expectedFailures);
+          assert.equal(cases.filter(test => test.status === 'passed').length, 6);
+          assert(failures.every(test => test.failureMessages.every(message => /expected|AssertionError/i.test(message))));
+          console.log('Confirmed seventeen completed-response assertion failures and six passing controls on the preceding source.');
+          JS_CHECK
+          git restore --source="$SOURCE_SHA" -- src/providers/azure/foundry-agent.ts
+          git diff --exit-code "$SOURCE_SHA"
+
+      - name: Run original architecture, lint and unused-code gates
+        run: |
+          npm run architecture:check
+          npm run lint:ci
+          npm run knip -- --no-progress --reporter github-actions
+
+      - name: Build source and app with original type checks
+        run: npm run build
+
+      - name: Run original full backend suite
+        run: npm run test -- --bail=0
+
+      - name: Verify exact source remains unchanged
+        if: always()
+        run: |
+          git restore --source="$SOURCE_SHA" -- src/providers/azure/foundry-agent.ts
+          git diff --exit-code "$SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
