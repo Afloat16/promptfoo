@@ -1,0 +1,93 @@
+name: Completed user accounting expectation verification
+
+on:
+  push:
+    branches:
+      - validation/20261208-user-accounting-tests-82c0623
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify target and user accounting expectations
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    env:
+      SOURCE_SHA: 82c0623e363bdf1ca2dd22888229321423b70085
+      SOURCE_TREE: aa40176867bc582db7e6cbfd3b34188e0ae447e5
+      BASE_SHA: 5381fa7db9f34e2a2fc8dda9bab70d31d68700e1
+      UPSTREAM_BASE: bcfe019906ba7dff3242d8a98b7e375d21586568
+      PROMPTFOO_ENABLE_OTEL: 'false'
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 82c0623e363bdf1ca2dd22888229321423b70085
+          fetch-depth: 4
+          persist-credentials: false
+
+      - name: Verify source identity and parent
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          test "$(git rev-parse HEAD^)" = "$BASE_SHA"
+          git diff --stat "$BASE_SHA" "$SOURCE_SHA"
+          git diff --exit-code "$BASE_SHA" "$SOURCE_SHA" -- src
+          test -z "${DISABLE_PRECOMMIT_LINT:-}"
+          git fetch --no-tags --depth=1 https://github.com/promptfoo/promptfoo.git "$UPSTREAM_BASE"
+          test "$(git rev-parse FETCH_HEAD)" = "$UPSTREAM_BASE"
+          git update-ref refs/remotes/origin/main "$UPSTREAM_BASE"
+
+      - name: Use repository Node version
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Use current CI isolated npm installation
+        run: |
+          npm install --prefix "$RUNNER_TEMP/npm-cli" --ignore-scripts npm@11.12.0 --registry=https://registry.npmjs.org/
+          printf '%s\n' "$RUNNER_TEMP/npm-cli/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Install locked dependencies and hooks
+        run: npm ci --registry=https://registry.npmjs.org/
+
+      - name: Run actual pre-commit hook on the candidate diff
+        run: |
+          git reset --soft "$BASE_SHA"
+          hook_status=0
+          bash .husky/pre-commit || hook_status=$?
+          diff_status=0
+          git diff --exit-code "$SOURCE_SHA" || diff_status=$?
+          git reset --soft "$SOURCE_SHA"
+          test "$hook_status" -eq 0
+          test "$diff_status" -eq 0
+
+      - name: Run original changed-file lint and formatting commands
+        run: |
+          npm run l
+          npm run f
+          git diff --exit-code "$SOURCE_SHA"
+
+      - name: Run original architecture, lint and unused-code gates
+        run: |
+          npm run architecture:check
+          npm run lint:ci
+          npm run knip -- --no-progress --reporter github-actions
+
+      - name: Build source and app with original type checks
+        run: npm run build
+
+      - name: Run complete backend suite and enumerate all failures
+        run: npm run test -- --bail=0
+
+      - name: Verify exact source remains unchanged
+        if: always()
+        run: |
+          git restore --source="$SOURCE_SHA" -- src/providers/simulatedUser.ts
+          git diff --exit-code "$SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
