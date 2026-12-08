@@ -138,6 +138,7 @@ describeCancellationEvaluator('caller cancellation target accounting', () => {
               prompt: auxiliary ? 2 : simulated ? 12 : 10,
               completion: auxiliary ? 3 : simulated ? 8 : 5,
               total: auxiliary ? 5 : simulated ? 20 : 15,
+              numRequests: simulated ? 3 : 1,
             },
             metadata: { interruptedStrategy: true },
           },
@@ -148,11 +149,37 @@ describeCancellationEvaluator('caller cancellation target accounting', () => {
         expect(rows[0].response?.incurredCost).toBeCloseTo(expectedCost, 8);
         const snapshots = rows[0].response?.metadata?.completedTargetResponses as {
           response: ProviderResponse;
+          accountingOnly?: true;
         }[];
-        expect(snapshots).toHaveLength(simulated ? 2 : 1);
+        const targetSnapshots = snapshots.filter((snapshot) => !snapshot.accountingOnly);
+        const userSnapshots = snapshots.filter((snapshot) => snapshot.accountingOnly);
+        expect(targetSnapshots).toHaveLength(simulated ? 2 : 1);
         if (simulated) {
-          expect(snapshots[0].response.output).toBe('completed first target');
+          expect(targetSnapshots[0].response).toMatchObject({
+            output: 'completed first target',
+            tokenUsage: { prompt: 2, completion: 3, total: 5, numRequests: 1 },
+          });
         }
+        expect(targetSnapshots.at(-1)?.response).toMatchObject({
+          output: auxiliary ? 'completed actual target' : 'paid partial output',
+          tokenUsage: {
+            prompt: auxiliary ? 2 : 10,
+            completion: auxiliary ? 3 : 5,
+            total: auxiliary ? 5 : 15,
+            numRequests: 1,
+          },
+        });
+        expect(targetSnapshots.every(({ response }) => Number(response.cost) > 0)).toBe(true);
+        expect(userSnapshots.map(({ response }) => response)).toEqual(
+          simulated
+            ? [
+                {
+                  tokenUsage: expect.objectContaining({ total: 0, numRequests: 1 }),
+                  cached: false,
+                },
+              ]
+            : [],
+        );
         if (mode !== 'CLI pause') {
           expect(rows[0].error).not.toContain('paused');
           expect(rows[0].error).not.toContain('--retry-errors');
@@ -160,7 +187,7 @@ describeCancellationEvaluator('caller cancellation target accounting', () => {
 
         cliState.resume = true;
         await evaluate(suite, record, { maxConcurrency: 1 });
-        expect(await record.getResults()).toHaveLength(1);
+        expect(await record.getResults()).toEqual(rows);
         expect(create).toHaveBeenCalledTimes(simulated ? 3 : 2);
         expect(strategy.callApi).toHaveBeenCalledTimes(simulated || auxiliary ? 1 : 0);
         expect(target.callApi).toHaveBeenCalledTimes(auxiliary ? 1 : 0);

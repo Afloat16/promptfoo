@@ -374,6 +374,7 @@ describeCancellationEvaluator('evaluator execution cancellation accounting', () 
               prompt: simulated ? 12 : 10,
               completion: simulated ? 8 : 5,
               total: simulated ? 20 : 15,
+              numRequests: simulated ? 3 : 1,
             },
             metadata: { interruptedStrategy: true },
           },
@@ -381,14 +382,33 @@ describeCancellationEvaluator('evaluator execution cancellation accounting', () 
         const snapshots = rows[0].response?.metadata?.completedTargetResponses as {
           prompt: string;
           response: ProviderResponse;
+          accountingOnly?: true;
         }[];
-        expect(snapshots).toHaveLength(simulated ? 2 : 1);
+        const targetSnapshots = snapshots.filter((snapshot) => !snapshot.accountingOnly);
+        const userSnapshots = snapshots.filter((snapshot) => snapshot.accountingOnly);
+        expect(targetSnapshots).toHaveLength(simulated ? 2 : 1);
         if (simulated) {
-          expect(snapshots[0].response.output).toBe('completed first target');
+          expect(targetSnapshots[0].response).toMatchObject({
+            output: 'completed first target',
+            tokenUsage: { prompt: 2, completion: 3, total: 5, numRequests: 1 },
+          });
         }
-        expect(snapshots.at(-1)?.response.output).toBe('paid partial target output');
-        expect(snapshots.every(({ response }) => Number(response.cost) > 0)).toBe(true);
-        const totalCost = snapshots.reduce(
+        expect(targetSnapshots.at(-1)?.response).toMatchObject({
+          output: 'paid partial target output',
+          tokenUsage: { prompt: 10, completion: 5, total: 15, numRequests: 1 },
+        });
+        expect(targetSnapshots.every(({ response }) => Number(response.cost) > 0)).toBe(true);
+        expect(userSnapshots.map(({ response }) => response)).toEqual(
+          simulated
+            ? [
+                {
+                  tokenUsage: expect.objectContaining({ total: 0, numRequests: 1 }),
+                  cached: false,
+                },
+              ]
+            : [],
+        );
+        const totalCost = targetSnapshots.reduce(
           (total, { response }) => total + Number(response.cost),
           0,
         );
@@ -398,7 +418,7 @@ describeCancellationEvaluator('evaluator execution cancellation accounting', () 
 
         cliState.resume = true;
         await evaluate(suite, record, { maxConcurrency: 1 });
-        expect(await record.getResults()).toHaveLength(1);
+        expect(await record.getResults()).toEqual(rows);
         expect(targetCall).toHaveBeenCalledTimes(simulated ? 2 : 1);
         expect(create).toHaveBeenCalledTimes(simulated ? 3 : 2);
         expect(strategy.callApi).toHaveBeenCalledTimes(simulated || delegated ? 1 : 0);
